@@ -1,0 +1,21 @@
+# Test 4, Latitude.sh side with host dm-crypt on the runner disk (aes-xts-plain64,
+# 512-bit key), the same layer as the OVH thin root. Two runs, one after the other.
+name: cpu-bench-lat-crypt
+
+on:
+  push:
+    branches: [cpu-bench-lat-crypt]
+
+jobs:
+  latitude-crypt-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude-crypt-1
+      runs_on: '["self-hosted", "latitude-bench"]'
+  latitude-crypt-2:
+    needs: latitude-crypt-1
+    if: always()
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude-crypt-2
+      runs_on: '["self-hosted", "latitude-bench"]'
