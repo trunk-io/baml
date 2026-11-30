@@ -1,0 +1,33 @@
+# Test 4 of the OVH to Latitude.sh evaluation: two cold runs on each site.
+# The runs on one site are sequential; the two sites run at the same time.
+name: cpu-bench
+
+on:
+  push:
+    branches: [cpu-bench]
+
+jobs:
+  ovh-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: ovh-1
+      runs_on: '"trunk=${{ github.run_id }}-${{ github.run_attempt }}-1..size=xlarge..memory=high"'
+  ovh-2:
+    needs: ovh-1
+    if: always()
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: ovh-2
+      runs_on: '"trunk=${{ github.run_id }}-${{ github.run_attempt }}-2..size=xlarge..memory=high"'
+  latitude-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude-1
+      runs_on: '["self-hosted", "latitude-bench"]'
+  latitude-2:
+    needs: latitude-1
+    if: always()
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude-2
+      runs_on: '["self-hosted", "latitude-bench"]'
