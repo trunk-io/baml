@@ -1,0 +1,21 @@
+# Test 4, loaded host with CPU pinning (ADR-0096 Option F): the runner VM on CCD0,
+# a busy 16 vCPU noise VM on CCD1. Two runs, one after the other.
+name: cpu-bench-latpin
+
+on:
+  push:
+    branches: [cpu-bench-latpin]
+
+jobs:
+  latitude-pin-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude-pin-1
+      runs_on: '["self-hosted", "latitude-bench"]'
+  latitude-pin-2:
+    needs: latitude-pin-1
+    if: always()
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude-pin-2
+      runs_on: '["self-hosted", "latitude-bench"]'
