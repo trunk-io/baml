@@ -1,0 +1,131 @@
+# One cold run of the "cargo test (x86_64-unknown-linux-musl)" job, for the
+# OVH against Latitude.sh CPU comparison (Test 4). No warm target/ tree, no
+# sccache, and the build and test steps run under /usr/bin/time -v.
+name: cpu-bench-job
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: "The runs-on value, as JSON."
+        type: string
+        required: true
+      label:
+        type: string
+        required: true
+
+jobs:
+  bench:
+    name: "cold musl build (${{ inputs.label }})"
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
+      # No compiler cache. Cargo reads an empty value as "no wrapper".
+      RUSTC_WRAPPER: ""
+      CARGO_BUILD_RUSTC_WRAPPER: ""
+      DO_NOT_TRACK: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          clean: true
+          persist-credentials: false
+
+      - name: "Remove any warm build output"
+        run: |
+          rm -rf baml_language/target target
+          du -sh baml_language || true
+
+      - name: "Record the host"
+        run: |
+          set -x
+          nproc
+          grep -m1 'model name' /proc/cpuinfo
+          free -g
+          df -h "$GITHUB_WORKSPACE"
+          env | grep -iE 'sccache|rustc_wrapper' || true
+          cat ~/.cargo/config.toml 2>/dev/null || true
+          head -1 /proc/stat > /tmp/stat-start
+
+      - name: "Install GNU time"
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/hashicorp.list
+          command -v /usr/bin/time || { sudo apt-get update && sudo apt-get install -y time; }
+
+      - name: "Install Rust toolchain"
+        working-directory: baml_language
+        run: |
+          set -euo pipefail
+          rustup show
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: "Setup musl cross toolchain"
+        uses: ./.github/actions/setup-musl-cross
+        with:
+          target: x86_64-unknown-linux-musl
+
+      - name: "Install cargo-nextest"
+        run: |
+          set -euo pipefail
+          mkdir -p "${CARGO_HOME:-$HOME/.cargo}/bin"
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C "${CARGO_HOME:-$HOME/.cargo}/bin"
+          cargo nextest --version
+
+      - name: "Fetch cargo dependencies"
+        working-directory: baml_language
+        run: cargo fetch
+
+      - name: "Build tests (timed)"
+        working-directory: baml_language
+        run: |
+          head -1 /proc/stat > /tmp/stat-build
+          /usr/bin/time -v -o /tmp/time-build.txt \
+            cargo build --tests --bin baml-cli --bin baml-pack-host --timings --workspace --exclude baml_tests --exclude "sdk_test_*" --exclude baml_bridge
+          cat /tmp/time-build.txt
+
+      - name: "Run tests (timed)"
+        working-directory: baml_language
+        continue-on-error: true
+        env:
+          BAML_PACK_HOST_PREBUILT: "1"
+        run: |
+          /usr/bin/time -v -o /tmp/time-test.txt \
+            cargo nextest run --workspace --exclude baml_tests --exclude "sdk_test_*" --exclude baml_bridge -E 'not binary(=baml_corpus) and not binary(=type_quiz)'
+
+      - name: "Summary"
+        if: always()
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import os, re, subprocess
+          def times(p):
+              try: t = open(p).read()
+              except OSError: return {}
+              g = lambda k: (re.search(re.escape(k) + r": (.*)", t) or [None, "?"])[1].strip()
+              return {"wall": g("Elapsed (wall clock) time (h:mm:ss or m:ss)"), "user": g("User time (seconds)"),
+                      "sys": g("System time (seconds)"), "maxrss_kb": g("Maximum resident set size (kbytes)")}
+          def stat(p):
+              try: f = [int(x) for x in open(p).read().split()[1:]]
+              except OSError: return None
+              return f
+          a, b = stat("/tmp/stat-start"), [int(x) for x in open("/proc/stat").readline().split()[1:]]
+          steal = (b[7] - a[7]) / max(1, sum(b) - sum(a)) * 100 if a else float("nan")
+          model = next(l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name"))
+          print(f"### ${{ inputs.label }}\n")
+          print(f"- CPU: {model}, nproc {os.cpu_count()}")
+          print(f"- build: {times('/tmp/time-build.txt')}")
+          print(f"- test: {times('/tmp/time-test.txt')}")
+          print(f"- steal over the job: {steal:.2f}%")
+          PY
+
+      - name: "Rename cargo timings"
+        if: always()
+        working-directory: baml_language
+        run: mv target/cargo-timings/cargo-timing.html "target/cargo-timings/cargo-timing-${{ inputs.label }}.html" || true
+
+      - name: "Upload cargo timings"
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: cargo-timings-${{ inputs.label }}
+          path: baml_language/target/cargo-timings/cargo-timing-*.html
+          if-no-files-found: ignore
