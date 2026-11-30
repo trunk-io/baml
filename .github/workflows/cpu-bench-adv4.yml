@@ -1,0 +1,21 @@
+# Test 4, OVH side pinned to the advance-4 workers (EPYC 4585PX, 128 GiB) with
+# the internal hw= key (TRUNK-24550). Two cold runs, one after the other.
+name: cpu-bench-adv4
+
+on:
+  push:
+    branches: [cpu-bench-adv4]
+
+jobs:
+  ovh-adv4-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: ovh-adv4-1
+      runs_on: '"trunk=${{ github.run_id }}-${{ github.run_attempt }}-1..size=xlarge..memory=high..hw=amd-epyc-4585px-16-core-processor-128g"'
+  ovh-adv4-2:
+    needs: ovh-adv4-1
+    if: always()
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: ovh-adv4-2
+      runs_on: '"trunk=${{ github.run_id }}-${{ github.run_attempt }}-2..size=xlarge..memory=high..hw=amd-epyc-4585px-16-core-processor-128g"'
