@@ -1,0 +1,21 @@
+# Test 4, loaded host: the 16 vCPU encrypted Latitude.sh runner with a second 16 vCPU
+# VM on the same node that keeps every vCPU busy. Two runs, one after the other.
+name: cpu-bench-latload
+
+on:
+  push:
+    branches: [cpu-bench-latload]
+
+jobs:
+  latitude-load-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude-load-1
+      runs_on: '["self-hosted", "latitude-bench"]'
+  latitude-load-2:
+    needs: latitude-load-1
+    if: always()
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude-load-2
+      runs_on: '["self-hosted", "latitude-bench"]'
