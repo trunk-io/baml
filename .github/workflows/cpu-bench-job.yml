@@ -91,7 +91,7 @@ jobs:
           BAML_PACK_HOST_PREBUILT: "1"
         run: |
           /usr/bin/time -v -o /tmp/time-test.txt \
-            cargo nextest run --workspace --exclude baml_tests --exclude "sdk_test_*" --exclude baml_bridge -E 'not binary(=baml_corpus) and not binary(=type_quiz)'
+            cargo nextest run --no-fail-fast --workspace --exclude baml_tests --exclude "sdk_test_*" --exclude baml_bridge -E 'not binary(=baml_corpus) and not binary(=type_quiz)'
 
       - name: "Summary"
         if: always()
