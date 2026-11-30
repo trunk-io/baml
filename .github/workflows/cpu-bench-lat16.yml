@@ -1,0 +1,21 @@
+# Test 4, Latitude.sh side with 16 guest vCPU (pod CPU limit 15 + 1 Kata default) and
+# host dm-crypt on the runner disk, the same as a Kiln xlarge VM. Two runs, one after the other.
+name: cpu-bench-lat16
+
+on:
+  push:
+    branches: [cpu-bench-lat16]
+
+jobs:
+  latitude16-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude16-1
+      runs_on: '["self-hosted", "latitude-bench"]'
+  latitude16-2:
+    needs: latitude16-1
+    if: always()
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude16-2
+      runs_on: '["self-hosted", "latitude-bench"]'
