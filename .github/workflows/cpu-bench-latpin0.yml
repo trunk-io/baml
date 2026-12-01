@@ -1,0 +1,21 @@
+# Test 4, equal load: the runner VM pinned to CCD0 (8 cores x 2 SMT), like OVH Option F,
+# with no other load on the host (the OVH workers were nearly idle). Two runs.
+name: cpu-bench-latpin0
+
+on:
+  push:
+    branches: [cpu-bench-latpin0]
+
+jobs:
+  latitude-pin0-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude-pin0-1
+      runs_on: '["self-hosted", "latitude-bench"]'
+  latitude-pin0-2:
+    needs: latitude-pin0-1
+    if: always()
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: latitude-pin0-2
+      runs_on: '["self-hosted", "latitude-bench"]'
