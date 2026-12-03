@@ -1,0 +1,21 @@
+# Vendor test on one ReliableSite host (Ryzen 9 9950X): the runner VM pinned to CCD0
+# (8 cores x 2 SMT), like OVH Option F, and a noise VM at 100% on CCD1. Two runs.
+name: cpu-bench-rs-noise
+
+on:
+  push:
+    branches: [cpu-bench-rs-noise]
+
+jobs:
+  reliablesite-noise-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: reliablesite-noise-1
+      runs_on: '["self-hosted", "reliablesite-bench"]'
+  reliablesite-noise-2:
+    needs: reliablesite-noise-1
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: reliablesite-noise-2
+      runs_on: '["self-hosted", "reliablesite-bench"]'
