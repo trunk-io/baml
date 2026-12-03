@@ -1,0 +1,21 @@
+# Vendor test on one ReliableSite host (Ryzen 9 9950X): the runner VM pinned to CCD0
+# (8 cores x 2 SMT), like OVH Option F, with no other load on the host. Two runs.
+name: cpu-bench-rs
+
+on:
+  push:
+    branches: [cpu-bench-rs]
+
+jobs:
+  reliablesite-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: reliablesite-1
+      runs_on: '["self-hosted", "reliablesite-bench"]'
+  reliablesite-2:
+    needs: reliablesite-1
+    if: always()
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: reliablesite-2
+      runs_on: '["self-hosted", "reliablesite-bench"]'
