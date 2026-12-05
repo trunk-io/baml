@@ -1,0 +1,21 @@
+# Vendor test on one dedicatednodes.io host (Ryzen 9 9950X, Amsterdam):
+# the runner VM pinned to CCD0 (8 cores x 2 SMT), like OVH Option F, and a noise VM at 100% on CCD1. Two runs.
+name: cpu-bench-dn-noise
+
+on:
+  push:
+    branches: [cpu-bench-dn-noise]
+
+jobs:
+  dedicatednodes-noise-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: dedicatednodes-noise-1
+      runs_on: '["self-hosted", "dedicatednodes-bench"]'
+  dedicatednodes-noise-2:
+    needs: dedicatednodes-noise-1
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: dedicatednodes-noise-2
+      runs_on: '["self-hosted", "dedicatednodes-bench"]'
