@@ -1,0 +1,21 @@
+# Vendor test on one dedicatednodes.io host (Ryzen 9 9950X, Amsterdam):
+# the runner VM pinned to CCD0 (8 cores x 2 SMT), like OVH Option F, with no other load on the host. Two runs.
+name: cpu-bench-dn
+
+on:
+  push:
+    branches: [cpu-bench-dn]
+
+jobs:
+  dedicatednodes-1:
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: dedicatednodes-1
+      runs_on: '["self-hosted", "dedicatednodes-bench"]'
+  dedicatednodes-2:
+    needs: dedicatednodes-1
+    if: ${{ !cancelled() }}
+    uses: ./.github/workflows/cpu-bench-job.yml
+    with:
+      label: dedicatednodes-2
+      runs_on: '["self-hosted", "dedicatednodes-bench"]'
