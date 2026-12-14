@@ -1,0 +1,90 @@
+name: Kiln repro - .NET backdate
+# Trunk fork only. Runs the "Backdate .NET SDK install" step of the csharp SDK leg
+# on a staging Kiln runner and on ubuntu-latest, with tracing.
+on:
+  push:
+    branches: [kiln/runner-images-repro]
+    paths: [.github/workflows/kiln-repro-dotnet.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backdate:
+    name: backdate (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: kiln-staging
+            runs-on: trunk-staging=${{ github.run_id }}-${{ github.run_attempt }}..size=xlarge..memory=high..region=us-west-staging
+          - name: ubuntu-latest
+            runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Environment
+        run: |
+          set -x
+          cat /etc/os-release | head -3
+          echo "ImageOS=${ImageOS:-} ImageVersion=${ImageVersion:-}"
+          id
+          cat /cache/trunk-template-variant 2>/dev/null || true
+          grep -E 'SigIgn|SigBlk' /proc/self/status
+          command -v sudo && sudo -n true && echo "sudo -n OK" || echo "sudo -n FAILED"
+          command -v dotnet || true
+          readlink -f "$(command -v dotnet)" || true
+          ls -ld /usr/share/dotnet /usr/share/dotnet/* || true
+          findmnt -T /usr/share/dotnet || true
+          sudo find /usr/share/dotnet | wc -l || true
+          sudo find /usr/share/dotnet -type l | wc -l || true
+          sudo find /usr/share/dotnet -printf '%y %u\n' | sort | uniq -c || true
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.301
+
+      - name: Backdate .NET SDK install (traced, no exit on error)
+        run: |
+          set -x
+          dotnet_root="$(dirname "$(readlink -f "$(command -v dotnet)")")"
+          echo "dotnet root: $dotnet_root"
+          ls -ld "$dotnet_root" "$dotnet_root/sdk" "$dotnet_root"/sdk/* || true
+          find "$dotnet_root" | wc -l
+          find "$dotnet_root" -printf '%y %u\n' | sort | uniq -c
+          set +e
+          find "$dotnet_root" -exec touch -t 200001010000 {} + 2>/tmp/touch1.err
+          echo "user touch rc=$?"; sort /tmp/touch1.err | sed -E 's/.*touch: //' | cut -c1-120 | head -20; wc -l < /tmp/touch1.err
+          sudo find "$dotnet_root" -exec touch -t 200001010000 {} + 2>/tmp/touch2.err
+          echo "sudo touch rc=$?"; head -20 /tmp/touch2.err; wc -l < /tmp/touch2.err
+          find "$dotnet_root" -newermt 2001-01-01 > /tmp/fresh.txt
+          echo "fresh entries: $(wc -l < /tmp/fresh.txt) bytes=$(wc -c < /tmp/fresh.txt)"
+          find "$dotnet_root" -newermt 2001-01-01 -printf '%y %u %TY-%Tm-%Td %p\n' | awk '{print $1,$2,$3}' | sort | uniq -c
+          head -20 /tmp/fresh.txt
+          find "$dotnet_root" -newermt 2001-01-01 -type l -printf '%p -> %l\n' | head -10
+          # The step's own pipeline, with each stage's status.
+          set -o pipefail
+          fresh="$(find "$dotnet_root" -newermt 2001-01-01 | head -5)"
+          echo "pipeline rc=$? PIPESTATUS=${PIPESTATUS[*]}"
+          echo "$fresh"
+          find "$dotnet_root" -newermt 2001-01-01 | head -5 >/dev/null
+          echo "PIPESTATUS=${PIPESTATUS[*]}"
+          exit 0
+
+      - name: Backdate .NET SDK install (verbatim)
+        run: |
+          dotnet_root="$(dirname "$(readlink -f "$(command -v dotnet)")")"
+          echo "dotnet root: $dotnet_root"
+          find "$dotnet_root" -exec touch -t 200001010000 {} + 2>/dev/null || true
+          if command -v sudo >/dev/null; then
+            sudo find "$dotnet_root" -exec touch -t 200001010000 {} + 2>/dev/null || true
+          fi
+          fresh="$(find "$dotnet_root" -newermt 2001-01-01 | head -5)"
+          if [ -n "$fresh" ]; then
+            echo "WARNING: some SDK files kept fresh mtimes (cache will under-hit):"
+            echo "$fresh"
+          fi
