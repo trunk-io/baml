@@ -31,6 +31,11 @@ name: Cargo Tests (Reusable)
 
 on:
   workflow_call:
+    inputs:
+      only_sdk:
+        description: "Trunk fork repro: run only this sdk-label leg"
+        type: string
+        default: ""
     # Optional so secretless fork PRs can use the local cache.
     secrets:
       BAML_SCCACHE_R2_ACCESS_KEY_ID:
@@ -70,7 +75,8 @@ jobs:
 
   cargo-test-linux:
     name: "cargo test (x86_64-unknown-linux-gnu)"
-    runs-on: trunk=${{ github.run_id }}-${{ github.run_attempt }}..size=xlarge
+    if: inputs.only_sdk == ''
+    runs-on: trunk-staging=${{ github.run_id }}-${{ github.run_attempt }}..size=xlarge..region=us-west-staging
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -195,7 +201,8 @@ jobs:
 
   cargo-test-linux-musl:
     name: "cargo test (x86_64-unknown-linux-musl)"
-    runs-on: trunk=${{ github.run_id }}-${{ github.run_attempt }}..size=xlarge..memory=high
+    if: inputs.only_sdk == ''
+    runs-on: trunk-staging=${{ github.run_id }}-${{ github.run_attempt }}..size=xlarge..memory=high..region=us-west-staging
     timeout-minutes: 35
     env:
       CARGO_BUILD_TARGET: x86_64-unknown-linux-musl
@@ -413,7 +420,7 @@ jobs:
     name: "cargo test (x86_64-pc-windows-msvc)"
     # Skip in the merge queue: windows already ran on the PR. The merge_group
     # event is inherited from ci.yaml through the workflow_call boundary.
-    if: ${{ github.event_name != 'merge_group' }}
+    if: ${{ github.event_name != 'merge_group' && inputs.only_sdk == '' }}
     # 8-vCPU + CARGO_BUILD_JOBS=16 (2x cores) was the value sweet spot for the
     # native Windows Rust builds (build-caching/04 Exp 7/9).
     runs-on: blacksmith-8vcpu-windows-2025
@@ -559,7 +566,7 @@ jobs:
             // and size/memory pick the machine (vCPU, and GB per vCPU:
             // low = 1, standard = 2, high = 4).
             const trunkRunner = (size, memory) =>
-              `trunk=${context.runId}-${process.env.GITHUB_RUN_ATTEMPT}..size=${size}..memory=${memory}`;
+              `trunk-staging=${context.runId}-${process.env.GITHUB_RUN_ATTEMPT}..size=${size}..memory=${memory}..region=us-west-staging`;
             const baseMatrix = [
               {
                 "sdk-label": "go",
@@ -878,7 +885,10 @@ jobs:
 
             // TODO(B-1545): Re-enable macOS SDK tests after the SIGABRT flakiness is fixed: https://linear.app/boundaryml2/issue/B-1545/investigate-flakiness-in-cargo-test-aarch64-apple-darwin-ci-job
             const enabledMatrix = baseMatrix.filter((entry) => entry["os-label"] !== "macos");
-            const matrix = context.eventName === "merge_group"
+            const onlySdk = "${{ inputs.only_sdk }}";
+            const matrix = onlySdk
+              ? enabledMatrix.filter((entry) => entry["sdk-label"] === onlySdk && entry["os-label"] === "linux")
+              : context.eventName === "merge_group"
               ? enabledMatrix.filter((entry) => entry["os-label"] === "linux")
               : enabledMatrix;
             const enabledSdkDirs = new Set(enabledMatrix.map((entry) => entry["sdk-dir"]));
@@ -894,6 +904,7 @@ jobs:
 
   sdk-test-coverage:
     name: "sdk test coverage"
+    if: inputs.only_sdk == ''
     runs-on: ubuntu-latest
     needs: sdk-test-matrix
     steps:
@@ -980,14 +991,14 @@ jobs:
           persist-credentials: false
           # A Trunk runner starts from a warm checkout of canary with a built
           # target/ tree. Keep the untracked build output so cargo reuses it.
-          clean: ${{ !startsWith(matrix.runs-on, 'trunk=') }}
+          clean: ${{ !startsWith(matrix.runs-on, 'trunk-staging=') }}
 
       # baml_artifact's build script tracks HEAD and refs/heads/canary. The
       # checkout rewrites both, which makes cargo rebuild every crate that
       # depends on baml_artifact. Backdate the refs so the warm target/ tree
       # stays fresh, and stamp the SHA that the warm tree was built from.
       - name: "Backdate the git refs baml_artifact tracks"
-        if: startsWith(matrix.runs-on, 'trunk=')
+        if: startsWith(matrix.runs-on, 'trunk-staging=')
         run: |
           echo "variant=$(cat "${XDG_CACHE_HOME:-/cache}/trunk-template-variant" 2>/dev/null || echo NONE)"
           basis="$(cat "${XDG_CACHE_HOME:-/cache}/trunk-template-basis-sha" 2>/dev/null || true)"
@@ -1018,7 +1029,7 @@ jobs:
         with:
           install_args: ${{ matrix.install-args }}
           # The Trunk runner image already holds the mise tools.
-          cache: ${{ !startsWith(matrix.runs-on, 'trunk=') }}
+          cache: ${{ !startsWith(matrix.runs-on, 'trunk-staging=') }}
 
       - name: "Install Ruby"
         if: matrix.sdk-label == 'ruby-sorbet'
@@ -1026,7 +1037,7 @@ jobs:
         with:
           # The Trunk runner image has only the latest patch of each Ruby
           # series, so ask for the series there.
-          ruby-version: ${{ startsWith(matrix.runs-on, 'trunk=') && '3.2' || '3.2.2' }}
+          ruby-version: ${{ startsWith(matrix.runs-on, 'trunk-staging=') && '3.2' || '3.2.2' }}
 
       - name: "Install .NET SDK"
         if: matrix.sdk-label == 'csharp'
@@ -1043,11 +1054,12 @@ jobs:
         if: matrix.sdk-label == 'csharp'
         shell: bash
         run: |
+          set -x
           dotnet_root="$(dirname "$(readlink -f "$(command -v dotnet)")")"
           echo "dotnet root: $dotnet_root"
-          find "$dotnet_root" -exec touch -t 200001010000 {} + 2>/dev/null || true
+          find "$dotnet_root" -exec touch -t 200001010000 {} + || true
           if command -v sudo >/dev/null; then
-            sudo find "$dotnet_root" -exec touch -t 200001010000 {} + 2>/dev/null || true
+            sudo find "$dotnet_root" -exec touch -t 200001010000 {} + || true
           fi
           fresh="$(find "$dotnet_root" -newermt 2001-01-01 | head -5)"
           if [ -n "$fresh" ]; then
@@ -1169,7 +1181,7 @@ jobs:
       # A Trunk runner already holds the Cargo registry and git state in its
       # warm template, so it skips this restore.
       - uses: Swatinem/rust-cache@v2
-        if: ${{ !startsWith(matrix.runs-on, 'trunk=') }}
+        if: ${{ !startsWith(matrix.runs-on, 'trunk-staging=') }}
         with:
           workspaces: "baml_language -> target"
           cache-all-crates: true
@@ -1332,7 +1344,8 @@ jobs:
 
   cargo-test-wasm:
     name: "cargo test (wasm32-unknown-unknown)"
-    runs-on: trunk=${{ github.run_id }}-${{ github.run_attempt }}..size=medium..memory=high
+    if: inputs.only_sdk == ''
+    runs-on: trunk-staging=${{ github.run_id }}-${{ github.run_attempt }}..size=medium..memory=high..region=us-west-staging
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
@@ -1464,7 +1477,8 @@ jobs:
 
   cargo-doc:
     name: "cargo doc"
-    runs-on: trunk=${{ github.run_id }}-${{ github.run_attempt }}..size=medium
+    if: inputs.only_sdk == ''
+    runs-on: trunk-staging=${{ github.run_id }}-${{ github.run_attempt }}..size=medium..region=us-west-staging
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
@@ -1561,6 +1575,7 @@ jobs:
 
   snapshot-tests:
     name: "Compiler, CLI, and snapshot tests"
+    if: inputs.only_sdk == ''
     uses: ./.github/workflows/compiler-tests.reusable.yaml
     secrets:
       BAML_SCCACHE_R2_ACCESS_KEY_ID: ${{ secrets.BAML_SCCACHE_R2_ACCESS_KEY_ID }}
@@ -1568,6 +1583,7 @@ jobs:
 
   cargo-timings:
     name: "cargo timings (merged)"
+    if: inputs.only_sdk == ''
     runs-on: ubuntu-latest
     needs:
       - cargo-test-linux
@@ -1588,6 +1604,7 @@ jobs:
           delete-merged: true
   sccache-stats:
     name: "sccache stats (merged)"
+    if: inputs.only_sdk == ''
     runs-on: ubuntu-latest
     needs:
       - cargo-test-linux

@@ -29,7 +29,7 @@ env:
 jobs:
   size-gate-linux:
     name: "measure-baml-size (linux)"
-    runs-on: trunk=${{ github.run_id }}-${{ github.run_attempt }}..size=medium
+    runs-on: trunk-staging=${{ github.run_id }}-${{ github.run_attempt }}..size=medium..region=us-west-staging
     timeout-minutes: 30
     continue-on-error: true
     steps:
@@ -340,7 +340,7 @@ jobs:
 
   size-gate-wasm:
     name: "measure-baml-size (wasm)"
-    runs-on: trunk=${{ github.run_id }}-${{ github.run_attempt }}..size=medium..memory=high
+    runs-on: trunk-staging=${{ github.run_id }}-${{ github.run_attempt }}..size=medium..memory=high..region=us-west-staging
     timeout-minutes: 25
     continue-on-error: true
     steps:

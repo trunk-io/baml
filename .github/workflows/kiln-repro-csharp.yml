@@ -1,0 +1,17 @@
+name: Kiln repro - csharp SDK leg
+# Trunk fork only. Runs only the linux csharp leg of the SDK tests, on staging Kiln.
+on:
+  push:
+    branches: [kiln/runner-images-repro]
+    paths: [.github/workflows/kiln-repro-csharp.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-tests:
+    name: Cargo Tests
+    uses: ./.github/workflows/cargo-tests.reusable.yaml
+    with:
+      only_sdk: csharp

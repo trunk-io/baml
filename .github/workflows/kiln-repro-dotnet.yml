@@ -76,6 +76,7 @@ jobs:
           exit 0
 
       - name: Backdate .NET SDK install (verbatim)
+        continue-on-error: true
         run: |
           dotnet_root="$(dirname "$(readlink -f "$(command -v dotnet)")")"
           echo "dotnet root: $dotnet_root"
@@ -88,3 +89,18 @@ jobs:
             echo "WARNING: some SDK files kept fresh mtimes (cache will under-hit):"
             echo "$fresh"
           fi
+
+      - name: Backdate .NET SDK install (fix - touch -h)
+        run: |
+          dotnet_root="$(dirname "$(readlink -f "$(command -v dotnet)")")"
+          echo "dotnet root: $dotnet_root"
+          find "$dotnet_root" -exec touch -h -t 200001010000 {} + 2>/dev/null || true
+          if command -v sudo >/dev/null; then
+            sudo find "$dotnet_root" -exec touch -h -t 200001010000 {} + 2>/dev/null || true
+          fi
+          fresh="$(find "$dotnet_root" -newermt 2001-01-01 | head -5)"
+          if [ -n "$fresh" ]; then
+            echo "WARNING: some SDK files kept fresh mtimes (cache will under-hit):"
+            echo "$fresh"
+          fi
+          echo "fresh after fix: $(find "$dotnet_root" -newermt 2001-01-01 | wc -l)"
