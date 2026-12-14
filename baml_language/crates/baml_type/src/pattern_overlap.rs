@@ -81,6 +81,7 @@ impl PatternOverlapEnv<'_> {
         AliasEquivCtx {
             aliases: self.aliases,
             lang: self.lang,
+            tuple_elements: crate::unify::TupleElements::StopAtDisjoint,
         }
     }
 }
@@ -272,7 +273,6 @@ fn pattern_atom_meet(pat: &Ty, member: &Ty, env: &PatternOverlapEnv<'_>) -> Over
             | Ty::Bool
             | Ty::Null
             | Ty::Uint8Array
-            | Ty::Media(..)
             | Ty::Literal(..)
             | Ty::Enum(..)
             | Ty::EnumVariant(..)

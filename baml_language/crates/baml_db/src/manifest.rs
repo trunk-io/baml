@@ -65,6 +65,11 @@ pub struct TestManifest {
     #[serde(default)]
     pub profiles: IndexMap<String, TestProfileManifest>,
 
+    /// `[test.incremental]`: what the project vouches for about its tests,
+    /// which `baml test` then need not prove when it narrows to a change.
+    #[serde(default)]
+    pub incremental: TestIncrementalManifest,
+
     #[serde(flatten)]
     pub unknown: IndexMap<String, toml::Value>,
 }
@@ -75,6 +80,23 @@ pub struct TestProfileManifest {
     /// intentionally an array, never a shell command string.
     #[serde(default)]
     pub args: Vec<String>,
+
+    #[serde(flatten)]
+    pub unknown: IndexMap<String, toml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TestIncrementalManifest {
+    /// Tests never affect each other through globals: each global's value is
+    /// what its own initializer built, and nothing changes it afterwards.
+    #[serde(default)]
+    pub assume_isolated_globals: bool,
+
+    /// Effects (`FsRead`, `Clock`, `Process`, ...) that incremental selection
+    /// ignores: no test runs on every run, shares external state, or reads the
+    /// sources because of them.
+    #[serde(default)]
+    pub ignore_effects: Vec<String>,
 
     #[serde(flatten)]
     pub unknown: IndexMap<String, toml::Value>,
@@ -212,18 +234,12 @@ pub enum ManifestError {
 }
 
 /// Refuse the manifest tables only the standard library's own manifests may
-/// carry. Package imports are not user surface area until they get a design
-/// pass, so a project manifest with `[dependencies]` (or the stdlib-only
-/// `[package].prelude`) is an error, not a silently ignored table.
+/// carry (`[package].prelude`). Path `[dependencies]` are allowed so user
+/// packages can compose local BAML libraries.
 pub fn reject_stdlib_only_tables(
     manifest: &BamlToml,
     toml_path: &std::path::Path,
 ) -> Result<(), ManifestError> {
-    if !manifest.dependencies.is_empty() {
-        return Err(ManifestError::DependenciesUnsupported {
-            path: toml_path.to_path_buf(),
-        });
-    }
     if manifest
         .package
         .as_ref()
@@ -322,6 +338,11 @@ pub fn unknown_field_warnings(manifest: &BamlToml) -> Vec<String> {
     for key in manifest.test.unknown.keys() {
         warnings.push(format!("ignoring unrecognized key `{key}` in [test]"));
     }
+    for key in manifest.test.incremental.unknown.keys() {
+        warnings.push(format!(
+            "ignoring unrecognized key `{key}` in [test.incremental]"
+        ));
+    }
     for (name, profile) in &manifest.test.profiles {
         for key in profile.unknown.keys() {
             warnings.push(format!(
@@ -400,6 +421,25 @@ mod tests {
     }
 
     #[test]
+    fn parses_test_incremental_facts() {
+        let m = parse(
+            "[test.incremental]\nassume_isolated_globals = true\n\
+             ignore_effects = [\"Process\", \"Random\"]\nfuture = 1\n",
+        )
+        .unwrap();
+        assert!(m.test.incremental.assume_isolated_globals);
+        assert_eq!(m.test.incremental.ignore_effects, vec!["Process", "Random"]);
+        assert!(
+            unknown_field_warnings(&m)
+                .iter()
+                .any(|w| w.contains("`future` in [test.incremental]"))
+        );
+        let m = parse("[package]\nname = \"app\"\n").unwrap();
+        assert!(!m.test.incremental.assume_isolated_globals);
+        assert!(m.test.incremental.ignore_effects.is_empty());
+    }
+
+    #[test]
     fn rejects_profile_args_as_a_shell_string() {
         assert!(parse("[test.profiles.regular]\nargs = \"-x '*::integration::*'\"\n").is_err());
     }
@@ -473,19 +513,14 @@ mod tests {
     }
 
     #[test]
-    fn project_manifests_may_not_declare_dependencies_or_prelude() {
+    fn project_manifests_allow_dependencies_and_reject_prelude() {
         let path = std::path::Path::new("baml.toml");
         let ok = parse("[package]\nname = \"app\"\n").unwrap();
         assert_eq!(reject_stdlib_only_tables(&ok, path), Ok(()));
         let deps =
             parse("[package]\nname = \"app\"\n[dependencies]\nutil = { path = \"../util\" }\n")
                 .unwrap();
-        assert_eq!(
-            reject_stdlib_only_tables(&deps, path),
-            Err(ManifestError::DependenciesUnsupported {
-                path: path.to_path_buf()
-            })
-        );
+        assert_eq!(reject_stdlib_only_tables(&deps, path), Ok(()));
         let prelude = parse("[package]\nname = \"app\"\nprelude = true\n").unwrap();
         assert_eq!(
             reject_stdlib_only_tables(&prelude, path),

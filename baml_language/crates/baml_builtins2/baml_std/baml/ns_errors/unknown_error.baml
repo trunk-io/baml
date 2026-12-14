@@ -58,9 +58,14 @@ class UnknownError {
         }
     }
 
-    //baml:mut_vm
+    //baml:trust_me_bro
     function _preserve_context(source: unknown, target: unknown) -> null throws never {
-        $rust_function
+        `
+            bb0: {
+                _0 = heap.preserve_error_context(copy _1, copy _2);
+                return;
+            }
+        `
     }
 
     implements root.ToString {

@@ -15,15 +15,11 @@ function _configured(value: string) -> string? {
 /// in every URL its userinfo, fragment and credential-named query values, and
 /// outside a URL the value of every credential-named assignment (`api_key=`,
 /// `"api_key": "…"`, `Authorization: Bearer …`).
-function _sanitize_text(text: string) -> string throws never {
-    $rust_function
-}
+rust function _sanitize_text(text: string) -> string throws never
 
 /// (internal) A request header's value as it may appear in a captured request:
 /// `REDACTED` for a credential-named header, else as itself.
-function _sanitize_request_header(name: string, value: string) -> string throws never {
-    $rust_function
-}
+rust function _sanitize_request_header(name: string, value: string) -> string throws never
 
 /// (internal) Recursive merge of one patch value into one base value. Public entry point
 /// is `ai.wire.merge_request_body`; this is the arm that recurses on objects.
@@ -35,8 +31,8 @@ function _merge_json(base: baml.json.json, patch: baml.json.json) -> baml.json.j
                 let base_object: map<string, baml.json.json> => {
                     // copy first so the base key order is preserved: `set` on an
                     // existing key keeps that key's original position.
-                    for (let key in base_object.keys()) {
-                        let _ = out.set(key, base_object.get(key));
+                    for (let (let key, let entry_value) in base_object.entries()) {
+                        let _ = out.set(key, entry_value);
                     }
                     null
                 },
@@ -44,8 +40,7 @@ function _merge_json(base: baml.json.json, patch: baml.json.json) -> baml.json.j
                 // loop below still drops its null (delete) entries.
                 _ => null,
             };
-            for (let key in patch_object.keys()) {
-                let value = patch_object.get(key);
+            for (let (let key, let value) in patch_object.entries()) {
                 match (value) {
                     null => {
                         let _ = out.delete(key);

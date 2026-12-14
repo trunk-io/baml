@@ -1,7 +1,7 @@
 /// An untyped JSON value.
 ///
 /// JSON's one number type splits into three arms here. `parse` reads an integral
-/// number as `int` when it fits BAML's 63-bit `int`, as `bigint` otherwise, and
+/// number as `int` when it fits BAML's 64-bit `int`, as `bigint` otherwise, and
 /// reads a number with a fraction or exponent as `float`. Decoding into a
 /// declared `int` (`to<int>`, `decode<int>`) is strict and rejects values
 /// outside the `int` range instead.
@@ -82,7 +82,6 @@ class SerializationError {
     reason: string,
 }
 
-//baml:mut_vm
 /// Parses one JSON document into an untyped `json` value.
 ///
 /// The whole string must be that document; trailing content is a syntax error,
@@ -96,9 +95,8 @@ class SerializationError {
 ///
 /// - `baml.json.ParseError` if `s` is not valid JSON, or holds a number with
 ///   a fraction or exponent too large for a `float`.
-function parse(s: string) -> json throws ParseError {
-    $rust_function
-}
+//rust:gc
+rust "std_json" function parse(s: string) -> json throws ParseError
 
 /// Parses JSON text and decodes it into `T`.
 ///
@@ -145,10 +143,19 @@ function decode<T>(s: string, naming: Naming = Naming.Declared) -> T
 
 /// (internal) `decode<T>`, with `naming` as a flag: aliased names when
 /// `aliased` holds.
-//baml:mut_vm
-//baml:may_yield
+//baml:dispatches from_json
+//baml:trust_me_bro
 function _decode<T>(s: string, aliased: bool) -> T throws ParseError | DecodeError {
-    $rust_function
+    `
+        let _3: type;
+        bb0: {
+            _3 = load_type(T);
+            _0 = do_not_use_heap_call json_decode<copy _3>(copy _1, copy _2) -> [bb1];
+        }
+        bb1: {
+            return;
+        }
+    `
 }
 
 /// Writes any BAML value as JSON text.
@@ -194,12 +201,19 @@ function stringify(
 
 /// (internal) `stringify`, with `naming` as a flag: aliased names when
 /// `aliased` holds.
-//baml:mut_vm
-//baml:may_yield
+//baml:dispatches to_json
+//baml:trust_me_bro
 function _stringify(value: unknown, aliased: bool, indent: int | string, omit_nulls: bool) -> string
     throws SerializationError
 {
-    $rust_function
+    `
+        bb0: {
+            _0 = do_not_use_heap_call json_stringify(copy _1, copy _2, copy _3, copy _4) -> [bb1];
+        }
+        bb1: {
+            return;
+        }
+    `
 }
 
 /// Converts any BAML value to a `json` value.
@@ -245,10 +259,17 @@ function from(value: unknown, naming: Naming = Naming.Declared, omit_nulls: bool
 
 /// (internal) `from`, with `naming` as a flag: aliased names when `aliased`
 /// holds.
-//baml:mut_vm
-//baml:may_yield
+//baml:dispatches to_json
+//baml:trust_me_bro
 function _from(value: unknown, aliased: bool, omit_nulls: bool) -> json throws SerializationError {
-    $rust_function
+    `
+        bb0: {
+            _0 = do_not_use_heap_call json_from(copy _1, copy _2, copy _3) -> [bb1];
+        }
+        bb1: {
+            return;
+        }
+    `
 }
 
 /// Decodes a `json` value into `T`.
@@ -262,7 +283,7 @@ function _from(value: unknown, aliased: bool, omit_nulls: bool) -> json throws S
 /// package is honored.
 ///
 /// The walk is a shape check rather than a coercion. A JSON string does not
-/// become an `int`, and a number outside BAML's 63-bit `int` is rejected
+/// become an `int`, and a number outside BAML's 64-bit `int` is rejected
 /// rather than widened to `float`. A `bigint` decodes from an integral JSON
 /// number, or from a JSON string holding an optional sign and ASCII decimal
 /// digits; leading zeroes and negative zero are normalized, and fractions,
@@ -326,10 +347,19 @@ function to<T>(j: json, naming: Naming = Naming.Declared) -> T throws DecodeErro
 
 /// (internal) `to<T>`, with `naming` as a flag: aliased names when `aliased`
 /// holds.
-//baml:mut_vm
-//baml:may_yield
+//baml:dispatches from_json
+//baml:trust_me_bro
 function _to<T>(j: json, aliased: bool) -> T throws DecodeError {
-    $rust_function
+    `
+        let _3: type;
+        bb0: {
+            _3 = load_type(T);
+            _0 = do_not_use_heap_call json_to<copy _3>(copy _1, copy _2) -> [bb1];
+        }
+        bb1: {
+            return;
+        }
+    `
 }
 
 /// Looks up `key` in a `json` value, or `null` if `j` is not a map or the key
@@ -340,9 +370,11 @@ function _to<T>(j: json, aliased: bool) -> T throws DecodeError {
 /// field read. The cost is that an absent key and a present `null` one look
 /// the same — when you need that distinction, narrow and use `map.has`
 /// yourself.
-//baml:mut_vm
 function field(j: json, key: string) -> json throws never {
-    $rust_function
+    match (j) {
+        let obj: map<string, json> => obj.get(key),
+        _ => null,
+    }
 }
 
 /// A `path` selector that is malformed, does not resolve, or selects a leaf
@@ -359,9 +391,154 @@ class PathError {
 
 /// (internal) The node `selector` picks out of `j`: the walk `path` runs
 /// before it decodes the leaf. Use `path`.
-//baml:mut_vm
 function _path(j: json, selector: string) -> json throws PathError {
-    $rust_function
+    if (!selector.starts_with(".") && !selector.starts_with("[")) {
+        throw PathError {
+            message: `selector must start with '.' or '[' (jq style), got '${selector}'`,
+            selector: selector,
+        };
+    }
+    let chars = selector.chars();
+    let n = chars.length();
+    let current = j;
+    let i = 0;
+    while (i < n) {
+        if (chars[i] == ".") {
+            // A dot step runs to the next `.` or `[`; a bare `.` selects
+            // nothing.
+            i += 1;
+            let start = i;
+            while (i < n && chars[i] != "." && chars[i] != "[") {
+                i += 1;
+            }
+            if (i > start) {
+                let key = selector.slice(start, i);
+                current = match (current) {
+                    let obj: map<string, json> => {
+                        if (!obj.has(key)) {
+                            throw PathError {
+                                message: `missing field '${key}'`,
+                                selector: selector,
+                            };
+                        }
+                        obj.get(key)
+                    },
+                    _ => {
+                        throw PathError {
+                            message: `field access '.${key}' on a non-object`,
+                            selector: selector,
+                        };
+                    },
+                };
+            }
+            continue;
+        }
+        if (chars[i] != "[") {
+            throw PathError {
+                message: `expected '.' or '[' at offset ${i}`,
+                selector: selector,
+            };
+        }
+        i += 1;
+        if (i >= n) {
+            throw PathError {
+                message: "unterminated '[' segment",
+                selector: selector,
+            };
+        }
+        let first = chars[i];
+        if (first == "\"" || first == "'") {
+            // A quoted key; `\` takes the next character as written.
+            i += 1;
+            let key_parts: string[] = [];
+            let closed = false;
+            while (i < n) {
+                let ch = chars[i];
+                if (ch == "\\") {
+                    if (i + 1 >= n) {
+                        throw PathError {
+                            message: "unterminated escape in quoted bracket key",
+                            selector: selector,
+                        };
+                    }
+                    key_parts.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if (ch == first) {
+                    closed = true;
+                    break;
+                }
+                key_parts.push(ch);
+            }
+            if (!closed || i >= n || chars[i] != "]") {
+                throw PathError {
+                    message: "unterminated quoted bracket key",
+                    selector: selector,
+                };
+            }
+            i += 1;
+            let key = key_parts.join("");
+            current = match (current) {
+                let obj: map<string, json> => {
+                    if (!obj.has(key)) {
+                        throw PathError {
+                            message: `missing field '${key}'`,
+                            selector: selector,
+                        };
+                    }
+                    obj.get(key)
+                },
+                _ => {
+                    throw PathError {
+                        message: `field access '.${key}' on a non-object`,
+                        selector: selector,
+                    };
+                },
+            };
+            continue;
+        }
+        let start = i;
+        while (i < n && chars[i] != "]") {
+            i += 1;
+        }
+        if (i >= n) {
+            throw PathError {
+                message: "unterminated '[' segment",
+                selector: selector,
+            };
+        }
+        let token = selector.slice(start, i);
+        i += 1;
+        let index = int.parse(token) catch (_) {
+            root.errors.ParseError => {
+                throw PathError {
+                    message: `bad bracket token '[${token}]'`,
+                    selector: selector,
+                };
+            },
+        };
+        current = match (current) {
+            let arr: json[] => {
+                let len = arr.length();
+                if (index < 0 || index >= len) {
+                    throw PathError {
+                        message: `index [${index}] out of bounds (length ${len})`,
+                        selector: selector,
+                    };
+                }
+                arr[index]
+            },
+            _ => {
+                throw PathError {
+                    message: `index [${index}] on a non-array`,
+                    selector: selector,
+                };
+            },
+        };
+    }
+    current
 }
 
 /// Navigates a jq-style selector into a `json` value and coerces the leaf to
@@ -499,6 +676,7 @@ function schema(t: reflect.Type, naming: Naming = Naming.Declared) -> json
 }
 
 /// `schema`, with `naming` as a flag: aliased names when `aliased` holds.
-function _schema(t: reflect.Type, aliased: bool) -> json throws root.errors.Unsupported {
-    $rust_io_function
-}
+//baml:effects none
+//rust:async
+rust "std_json" function _schema(t: reflect.Type, aliased: bool) -> json
+    throws root.errors.Unsupported

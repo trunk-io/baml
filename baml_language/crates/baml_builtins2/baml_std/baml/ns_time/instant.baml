@@ -38,9 +38,9 @@ class Instant {
     /// - `baml.panics.HostUnavailable` if the host provides no clock. A missing
     ///   clock is a property of the platform, not of the call, so there is
     ///   nothing for a caller to handle — hence a panic rather than an error.
-    function now() -> Instant throws never {
-        $rust_io_function
-    }
+    //baml:effects Clock
+    //rust:async
+    rust "std_time" function now() -> Instant throws never
 
     /// The time elapsed since `self`, i.e. `Instant.now() - self`. Negative if
     /// `self` is in the future.
@@ -89,10 +89,8 @@ class Instant {
     /// ```baml
     /// let t = baml.time.Instant.parse("2026-05-27T12:00:00Z");
     /// ```
-    //baml:mut_vm
-    function parse(s: string) -> Instant throws root.errors.ParseError {
-        $rust_function
-    }
+    //rust:gc
+    rust "std_time" function parse(s: string) -> Instant throws root.errors.ParseError
 
     implements root.ToString {
         /// Serializes `self` to a [RFC 3339](https://datatracker.ietf.org/doc/html/rfc3339)
@@ -137,7 +135,22 @@ class Instant {
     ///   `baml.ToString.to_string` turns that into a panic, while `to_json`
     ///   surfaces it as a `baml.json.SerializationError`.
     function _to_string_impl(self) -> string throws root.errors.InvalidArgument {
-        $rust_function
+        let (let days, let time_ns) = _split_civil_nanos(
+            self._nanoseconds,
+            "Instant.to_string",
+        ) catch (_) {
+            root.errors.InvalidArgument => {
+                throw root.errors.InvalidArgument {
+                    message: "Could not serialize Instant with year out of Rfc3339 timestamp range.",
+                };
+            },
+        };
+        if (days < -719528) {
+            throw root.errors.InvalidArgument {
+                message: "Could not serialize Instant with year out of Rfc3339 timestamp range.",
+            };
+        }
+        _format_date(days, "Instant.to_string") + "T" + _format_clock(time_ns) + "Z"
     }
     implements root.FromJson {
         /// Decodes an `Instant` from a JSON string, accepting exactly what

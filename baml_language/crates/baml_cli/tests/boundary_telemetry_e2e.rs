@@ -110,7 +110,6 @@ fn assert_ingest_forbidden(output: &std::process::Output, endpoint: &str) {
 }
 
 fn run(project: &Path, boundary_url: &str, telemetry: &str, expected_success: bool) {
-    common::share_build_cache(&project.join("home"));
     let output = Command::new(common::baml_cli())
         .args(["run", "main"])
         .current_dir(project)
@@ -364,7 +363,6 @@ fn execute_case(
     credential: &str,
     args: &[&str],
 ) -> std::process::Output {
-    common::share_build_cache(&project.join("home"));
     Command::new(common::baml_cli())
         .args(args)
         .current_dir(project)
@@ -421,7 +419,6 @@ async fn telemetry_off_prevents_cloud_requests_for_run_and_test() {
         .unwrap(),
     )
     .unwrap();
-    common::share_build_cache(&home);
     for credential in [None, Some(KEY)] {
         for level in ["off", "0", "false", "no"] {
             for args in [&["run", "main"][..], &["test"][..]] {
@@ -1121,7 +1118,6 @@ async fn telemetry_off_ignores_unused_boundary_configuration() {
         "function main() -> int { 7 }\ntestset \"smoke\" { test \"ok\" { assert.is_true(true) } }\n",
     );
     let home = temp.path().join("home");
-    common::share_build_cache(&home);
     for boundary in [
         "project = 42\napi_url = false",
         "project = \"fixture/app\"\napi_url = \"not a URL\"",
@@ -1158,6 +1154,95 @@ async fn telemetry_off_ignores_unused_boundary_configuration() {
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
+/// A BCS that takes every recording upload, heartbeat and build, and asks
+/// for each build's source at `/build-source`.
+async fn serve_builds(server: &MockServer) {
+    let base = server.uri();
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/v1/recordings/[^/]+/uploads:prepare$"))
+        .respond_with({
+            let base = base.clone();
+            move |request: &Request| {
+                ResponseTemplate::new(200).set_body_json(cloud_protocol::response(
+                    request,
+                    &base,
+                    &[],
+                ))
+            }
+        })
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/v1/recordings/[^/]+/heartbeat$"))
+        .respond_with(ResponseTemplate::new(204))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/v1/builds$"))
+        .respond_with(move |request: &Request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            if !bcs_takes_registration(&body) {
+                return ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                    "error": "malformed build registration",
+                }));
+            }
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "status": "upload_required",
+                "presigned_put_url": format!("{base}/build-source"),
+                "expires_at_unix_ms": u64::MAX,
+            }))
+        })
+        .mount(server)
+        .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(server)
+        .await;
+}
+
+/// Whether BCS's `POST /v1/builds` takes `body`. BCS's `shared/api` types
+/// deny unknown fields, so a key outside them fails the whole registration.
+fn bcs_takes_registration(body: &serde_json::Value) -> bool {
+    fn keys_within(value: &serde_json::Value, allowed: &[&str]) -> bool {
+        match value {
+            serde_json::Value::Null => true,
+            serde_json::Value::Object(object) => {
+                object.keys().all(|key| allowed.contains(&key.as_str()))
+            }
+            _ => false,
+        }
+    }
+    keys_within(body, &["target", "build", "package", "program", "source"])
+        && keys_within(
+            &body["build"],
+            &[
+                "build_id",
+                "timestamp_ns",
+                "origin",
+                "git",
+                "source_hash",
+                "compilation_unit_hash",
+            ],
+        )
+        && keys_within(
+            &body["build"]["git"],
+            &["remote", "hash", "dirty", "branch", "package_path"],
+        )
+        && keys_within(
+            &body["package"],
+            &[
+                "compilation_unit_hash",
+                "package_interface",
+                "dependencies",
+                "name",
+                "version",
+                "compiler_version",
+            ],
+        )
+        && keys_within(&body["program"], &["program_id", "static_packages"])
+        && keys_within(&body["source"], &["sha256", "byte_length"])
+}
+
 /// A package compiled at run time is a build of its own (BEP-088), beside
 /// the program's, and `upload_source = false` keeps the text of both from
 /// Boundary while the builds still register.
@@ -1174,38 +1259,7 @@ async fn a_runtime_compile_registers_a_dynamic_build_and_opting_out_withholds_so
     );
     let server = MockServer::start().await;
     let base = server.uri();
-    Mock::given(method("POST"))
-        .and(path_regex(r"^/v1/recordings/[^/]+/uploads:prepare$"))
-        .respond_with({
-            let base = base.clone();
-            move |request: &Request| {
-                ResponseTemplate::new(200).set_body_json(cloud_protocol::response(
-                    request,
-                    &base,
-                    &[],
-                ))
-            }
-        })
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path_regex(r"^/v1/recordings/[^/]+/heartbeat$"))
-        .respond_with(ResponseTemplate::new(204))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path_regex(r"^/v1/builds$"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "status": "upload_required",
-            "presigned_put_url": format!("{base}/build-source"),
-            "expires_at_unix_ms": u64::MAX,
-        })))
-        .mount(&server)
-        .await;
-    Mock::given(method("PUT"))
-        .respond_with(ResponseTemplate::new(200))
-        .mount(&server)
-        .await;
+    serve_builds(&server).await;
 
     // What the run registered, by origin, and the sources it uploaded.
     let run = || async {
@@ -1269,4 +1323,220 @@ async fn a_runtime_compile_registers_a_dynamic_build_and_opting_out_withholds_so
         ]
     );
     assert!(sources.is_empty(), "no source leaves an opted-out project");
+}
+
+/// A span of a package compiled at run time reaches its source: its
+/// function's definition names the package's build, which the recording's
+/// header does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_runtime_compiled_function_names_its_build() {
+    use btel_recorder::proto::function_definition::Resolution;
+
+    let temp = fixture(
+        r#"type Nested = () -> int throws unknown
+
+function main() -> int throws unknown {
+  let outer = reflect.Package.compile({"outer.baml": `
+function nested() -> int throws unknown {
+  let inner = reflect.Package.compile({"inner.baml": "function leaf() -> int { 1 }"})
+  let leaf = inner.get_function<() -> int>("root.leaf")
+  leaf()
+}
+`})
+  let nested = outer.get_function<Nested>("root.nested")
+  nested()
+}
+"#,
+    );
+    let server = MockServer::start().await;
+    let base = server.uri();
+    serve_builds(&server).await;
+    let output = execute_case(temp.path(), &base, KEY, &["run", "main"]);
+    assert!(output.status.success(), "{output:?}");
+
+    let requests = server.received_requests().await.unwrap();
+    let builds: Vec<serde_json::Value> = requests
+        .iter()
+        .filter(|request| request.url.path() == "/v1/builds")
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    let build_of = |file: &str| {
+        builds
+            .iter()
+            .find(|build| {
+                requests.iter().any(|request| {
+                    request.url.path() == "/build-source"
+                        && build["source"]["sha256"]
+                            == hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&request.body))
+                                .as_str()
+                        && serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()[file]
+                            .is_string()
+                })
+            })
+            .unwrap_or_else(|| panic!("the build of {file} registers: {builds:?}"))
+    };
+    let program = builds
+        .iter()
+        .find(|build| build["build"]["origin"] == "run")
+        .expect("the program's build registers");
+    let (outer, inner) = (build_of("outer.baml"), build_of("inner.baml"));
+    assert_eq!(builds.len(), 3, "{builds:?}");
+
+    let recordings: Vec<btel_recorder::proto::RecordingFile> = requests
+        .iter()
+        .filter(|request| request.method == "PUT" && request.url.path() != "/build-source")
+        .filter_map(|request| {
+            UploadEnvelope::decode(request.body.as_slice())
+                .unwrap()
+                .recording_file
+        })
+        .map(|bytes| btel_recorder::proto::RecordingFile::decode(bytes.as_slice()).unwrap())
+        .collect();
+    let definitions: Vec<_> = recordings
+        .iter()
+        .filter_map(|recording| recording.definitions.as_ref())
+        .flat_map(|definitions| &definitions.functions)
+        .filter_map(|function| match &function.resolution {
+            Some(Resolution::Metadata(metadata)) => Some(metadata),
+            _ => None,
+        })
+        .collect();
+    let defined = |fqn: &str| {
+        definitions
+            .iter()
+            .find(|metadata| metadata.fqn == fqn)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{fqn} is defined: {:?}",
+                    definitions.iter().map(|m| &m.fqn).collect::<Vec<_>>()
+                )
+            })
+    };
+    let hex_of = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
+    for (fqn, build) in [("user.nested", outer), ("user.leaf", inner)] {
+        let metadata = defined(fqn);
+        assert_eq!(
+            metadata.build_id,
+            Some(hex_of(&build["build"]["build_id"])),
+            "{fqn}"
+        );
+        assert_eq!(
+            metadata.compilation_unit_hash,
+            Some(hex_of(&build["package"]["compilation_unit_hash"])),
+            "{fqn}"
+        );
+    }
+    // The program's own function leaves its build to the header.
+    let main = defined("user.main");
+    assert_eq!(main.build_id, None);
+    assert!(recordings.iter().any(|recording| {
+        let header = recording.header.as_ref().unwrap();
+        header.format_minor == btel_core::recording::minor::FUNCTION_BUILD
+            && header.build.as_ref().map(|build| &build.build_id)
+                == Some(&hex_of(&program["build"]["build_id"]))
+    }));
+}
+
+/// A function of a package compiled at run time that no span observes is
+/// still defined before a record names it: the log it emits and the frames
+/// of an error raised through it resolve to its metadata and its build.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unobserved_runtime_compiled_function_is_defined_before_its_log_and_error_name_it() {
+    use btel_recorder::proto::{function_definition::Resolution, span_event::Event};
+
+    let temp = fixture(
+        r#"type Speak = () -> int throws never
+type Fail = () -> int throws string
+
+function main() -> int throws unknown {
+  let compiled = reflect.Package.compile({"speak.baml": `
+function speak() -> int {
+  log.info("hi")
+  1
+}
+
+function fail() -> int throws string {
+  throw "boom"
+}
+`})
+  let speak = compiled.get_function<Speak>("root.speak")
+  let fail = compiled.get_function<Fail>("root.fail")
+  let caught = fail($trace = trace.hidden()) catch (e) {
+    _ => 2
+  }
+  speak($trace = trace.hidden()) + caught
+}
+"#,
+    );
+    let server = MockServer::start().await;
+    serve_builds(&server).await;
+    let output = execute_case(temp.path(), &server.uri(), KEY, &["run", "main"]);
+    assert!(output.status.success(), "{output:?}");
+
+    let requests = server.received_requests().await.unwrap();
+    let dynamic = requests
+        .iter()
+        .filter(|request| request.url.path() == "/v1/builds")
+        .map(|request| serde_json::from_slice::<serde_json::Value>(&request.body).unwrap())
+        .find(|build| build["build"]["origin"] == "dynamic")
+        .expect("the compiled package registers a build");
+    let dynamic_build = hex::decode(dynamic["build"]["build_id"].as_str().unwrap()).unwrap();
+    let recordings: Vec<btel_recorder::proto::RecordingFile> = requests
+        .iter()
+        .filter(|request| request.method == "PUT" && request.url.path() != "/build-source")
+        .filter_map(|request| {
+            UploadEnvelope::decode(request.body.as_slice())
+                .unwrap()
+                .recording_file
+        })
+        .map(|bytes| btel_recorder::proto::RecordingFile::decode(bytes.as_slice()).unwrap())
+        .collect();
+    let metadata_of = |id: u64| {
+        recordings
+            .iter()
+            .filter_map(|recording| recording.definitions.as_ref())
+            .flat_map(|definitions| &definitions.functions)
+            .filter(|function| function.function_id == id)
+            .find_map(|function| match &function.resolution {
+                Some(Resolution::Metadata(metadata)) => Some(metadata.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("function {id} is defined"))
+    };
+
+    let logs: Vec<u64> = recordings
+        .iter()
+        .filter_map(|recording| recording.spans.as_ref())
+        .flat_map(|spans| &spans.sections)
+        .flat_map(|section| &section.events)
+        .filter_map(|event| match &event.event {
+            Some(Event::Log(log)) => Some(log.function_id),
+            _ => None,
+        })
+        .collect();
+    let [log] = logs[..] else {
+        panic!("one log: {logs:?}")
+    };
+    let speak = metadata_of(log);
+    assert_eq!(speak.fqn, "user.speak");
+    assert_eq!(speak.build_id.as_deref(), Some(dynamic_build.as_slice()));
+
+    let raised: Vec<u64> = recordings
+        .iter()
+        .filter_map(|recording| recording.errors.as_ref())
+        .flat_map(|errors| &errors.raises)
+        .flat_map(|raise| {
+            raise
+                .function_id
+                .into_iter()
+                .chain(raise.frames.iter().filter_map(|frame| frame.function_id))
+        })
+        .collect();
+    assert!(!raised.is_empty(), "the throw records its raise");
+    let fail = raised
+        .iter()
+        .map(|id| metadata_of(*id))
+        .find(|metadata| metadata.fqn == "user.fail")
+        .expect("the raise names user.fail");
+    assert_eq!(fail.build_id.as_deref(), Some(dynamic_build.as_slice()));
 }

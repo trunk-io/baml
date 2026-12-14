@@ -1,9 +1,9 @@
 //! What a runtime compile produces and what a `reflect.CompileArtifact`
 //! holds between `_compile` and `_finish`.
 
-use baml_linker_types::{EmittedPackage, ItemPath, SessionInitializer};
+use baml_linker_types::{Digest, EmittedPackage};
 use bex_heap::Handle;
-use bex_vm_types::{RuntimeCompileDiagnostic, SessionEvalLease, SessionVisibleSymbol};
+use bex_vm_types::{RuntimeCompileDiagnostic, RuntimePackageIdentity};
 use indexmap::IndexMap;
 
 /// Successful compiler output retained by the runtime: one package's
@@ -11,69 +11,24 @@ use indexmap::IndexMap;
 /// it was compiled against.
 #[derive(Debug)]
 pub struct RuntimeCompileArtifact {
-    /// The package (or submission) as emitted: builtin and dependency
+    /// The package as emitted: builtin and dependency
     /// declarations are imports the graft binds.
     pub emitted: EmittedPackage,
     /// Versioned artifact containing the enriched check surface for mounting
     /// this package in a later compile.
     pub interface_blob: Vec<u8>,
+    /// Mapping from each mounted package or anonymous declaration's `.bmeta`
+    /// digest to its [`RuntimePackageIdentity`], so the VM graft can bind
+    /// content-addressed `Locator::Transitive { digest }` entries even against
+    /// projected `with_types` views and anonymous runtime classes/enums that
+    /// carry no compiled `.bmeta` blob on the heap.
+    pub mount_digests: Vec<(Digest, RuntimePackageIdentity)>,
     /// Non-error diagnostics produced by the successful compilation.
     pub diagnostics: Vec<RuntimeCompileDiagnostic>,
-    pub kind: ArtifactKind,
     /// The compile as a build, when the request asked for one
     /// (`RuntimeCompileRequest::record_build`) and the package is a whole
     /// one.
     pub build: Option<Box<btel_types::BuildRegistration>>,
-}
-
-/// Which runtime compilation door produced an artifact.
-#[derive(Debug)]
-pub enum ArtifactKind {
-    Package,
-    Session {
-        meta: RuntimeSessionCompileArtifact,
-        /// S-9 permit transferred from the request to the successful artifact.
-        lease: SessionEvalLease,
-    },
-}
-
-/// Compiler-owned Session metadata retained after the fresh database drops.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RuntimeSessionCompileArtifact {
-    pub submission_name: String,
-    /// Hoisted declarations are committed before the first initializer runs.
-    pub declaration_source: String,
-    pub declarations: IndexMap<String, SessionVisibleSymbol>,
-    pub steps: Vec<RuntimeSessionStep>,
-    /// The step whose value is the submission's observable result.
-    pub result_step: Option<usize>,
-    /// The submission's `let` helpers as the emitter recorded them, in
-    /// execution order.
-    pub initializers: Vec<SessionInitializer>,
-}
-
-/// What one emitted initializer commits when it returns successfully.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RuntimeSessionStep {
-    /// The generated `let` receiving the initializer's result.
-    pub global: ItemPath,
-    /// An existing session cell to update after this initializer succeeds.
-    /// `None` means the generated `let` itself receives the value.
-    pub commit_global: Option<ItemPath>,
-    pub kind: RuntimeSessionStepKind,
-}
-
-/// The two legal commit shapes of a Session initializer step.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RuntimeSessionStepKind {
-    Expression,
-    Binding {
-        /// Source-visible binding committed by this step.
-        name: String,
-        symbol: SessionVisibleSymbol,
-        /// Replayed source fragment appended only after this step succeeds.
-        replay_source: String,
-    },
 }
 
 /// A compile's output together with the dependency packages it was compiled
@@ -81,11 +36,14 @@ pub enum RuntimeSessionStepKind {
 /// spelled it by. `_finish` binds the package's dependencies from these pins
 /// — never from its own argument, which it only checks against them — so the
 /// declarations the output references are the ones the compiler read, and
-/// they stay alive until the artifact is consumed or dropped. A session's
-/// artifact pins nothing: its dependency table is the session package's.
+/// they stay alive until the artifact is consumed or dropped.
 pub struct PinnedArtifact {
     pub artifact: RuntimeCompileArtifact,
     pub pins: IndexMap<String, Handle>,
+    /// GC-rooted handles for mounted packages and anonymous declarations paired
+    /// with their `.bmeta` digests, so `_finish` resolves transitive slots
+    /// safely even when GC moves heap objects between `_compile` and `_finish`.
+    pub mount_pins: Vec<(Digest, Handle)>,
 }
 
 /// One-shot storage used by the BAML `CompileArtifact` wrapper: holds the
@@ -114,6 +72,7 @@ impl bex_vm_types::BexRustData for RuntimeCompileArtifactSlot {
         {
             let artifact = &mut pinned.artifact;
             meter.bytes(artifact.interface_blob.capacity());
+            measure_vec(meter, &artifact.mount_digests);
             measure_vec(meter, &artifact.diagnostics);
             for diagnostic in &artifact.diagnostics {
                 measure_diagnostic(meter, diagnostic);
@@ -122,6 +81,7 @@ impl bex_vm_types::BexRustData for RuntimeCompileArtifactSlot {
             for key in pinned.pins.keys() {
                 meter.bytes(key.capacity());
             }
+            measure_vec(meter, &pinned.mount_pins);
             if let Some(build) = &artifact.build {
                 measure_build(meter, build);
             }
@@ -171,41 +131,7 @@ impl bex_vm_types::BexRustData for RuntimeCompileArtifactSlot {
                 measure_vec(meter, &tail.global_imports);
                 measure_vec(meter, &tail.slot_objects);
             }
-            if let ArtifactKind::Session { meta, .. } = &artifact.kind {
-                meter.bytes(meta.submission_name.capacity());
-                meter.bytes(meta.declaration_source.capacity());
-                meter.bytes(
-                    meta.declarations.capacity()
-                        * size_of::<(String, SessionVisibleSymbol, usize)>(),
-                );
-                for (name, symbol) in &meta.declarations {
-                    meter.bytes(name.capacity());
-                    measure_session_symbol(meter, symbol);
-                }
-                measure_vec(meter, &meta.steps);
-                for step in &meta.steps {
-                    if let RuntimeSessionStepKind::Binding {
-                        name,
-                        replay_source,
-                        symbol,
-                    } = &step.kind
-                    {
-                        meter.bytes(name.capacity());
-                        meter.bytes(replay_source.capacity());
-                        measure_session_symbol(meter, symbol);
-                    }
-                }
-                measure_vec(meter, &meta.initializers);
-            }
         }
-    }
-}
-
-fn measure_session_symbol(meter: &mut bex_vm_types::Meter, symbol: &SessionVisibleSymbol) {
-    meter.bytes(symbol.internal.capacity());
-    if let bex_vm_types::SessionVisibleKind::TypeBinding { type_value, bounds } = &symbol.kind {
-        meter.bytes(type_value.capacity());
-        meter.bytes(bounds.capacity());
     }
 }
 
@@ -282,6 +208,7 @@ mod memory_tests {
                 },
                 build: None,
                 interface_blob: Vec::new(),
+                mount_digests: Vec::new(),
                 diagnostics: vec![RuntimeCompileDiagnostic {
                     code: "warning".into(),
                     message: "y".repeat(50_000),
@@ -289,9 +216,9 @@ mod memory_tests {
                     span: None,
                     details: None,
                 }],
-                kind: ArtifactKind::Package,
             },
             pins: IndexMap::new(),
+            mount_pins: Vec::new(),
         });
         let mut meter = Meter::census();
         slot.measure(&mut meter);
@@ -337,10 +264,11 @@ mod memory_tests {
                     )])),
                 })),
                 interface_blob: Vec::new(),
+                mount_digests: Vec::new(),
                 diagnostics: Vec::new(),
-                kind: ArtifactKind::Package,
             },
             pins: IndexMap::new(),
+            mount_pins: Vec::new(),
         });
         let mut meter = Meter::census();
         slot.measure(&mut meter);

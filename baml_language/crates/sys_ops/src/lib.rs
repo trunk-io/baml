@@ -4,7 +4,7 @@
 
 // SysOps struct, IO traits (IoClassFsFile, IoNamespaceFs, etc.),
 // view/owned types, from_impl, all_host_unavailable — all generated from
-// `.baml` `$rust_io_function` definitions by `baml_builtins2_codegen`.
+// `.baml` IO `rust function` definitions by `baml_builtins2_codegen`.
 #[allow(
     dead_code,
     non_snake_case,
@@ -40,11 +40,11 @@ pub mod io {
 // ============================================================================
 // RuntimeIo adapter (generated from .baml files via baml_builtins2_codegen)
 // ============================================================================
-// Every `$rust_io_function` in the ns_* .baml files is used by
+// Every IO `rust function` in the ns_* .baml files is used by
 // `baml_builtins2_codegen` to generate the `RuntimeIo` trait (in
 // `sys_types::runtime_io`). RuntimeIo is a flat, typed async interface to the
 // sys-ops -- no VM plumbing (BexHeap, SysOpContext, CallId) in its signatures.
-// A `@@rust_type` instance's operations are methods of its resource trait
+// A `rust class` instance's operations are methods of its resource trait
 // instead; the trait's docs name every sys-op it leaves out.
 // Crates like `sys_auth` take `&dyn RuntimeIo` to call into the runtime IO
 // layer (HTTP, env, filesystem, shell) without coupling to the VM.
@@ -324,7 +324,11 @@ mod schema {
         };
 
         let (mut root, root_class) = match ty {
-            SapTy::Class(head, _) if llm_shape(ctx, ty).is_none() => {
+            SapTy::Class(head, _)
+                if llm_shape(ctx, ty).is_none()
+                    && class_media(ctx, head)
+                        .is_none_or(|kind| kind == baml_type::MediaKind::Generic) =>
+            {
                 let id = DefId::Class(head.clone());
                 builder.building.insert(id.clone());
                 let schema = builder.definition(&id)?;
@@ -370,7 +374,7 @@ mod schema {
                 return seen.insert(DefId::Shaped(ty.clone())) && walk(shape, ctx, analysis, seen);
             }
             match ty {
-                SapTy::Media(_) => true,
+                SapTy::Class(head, _) if class_media(ctx, head).is_some() => true,
                 SapTy::Union(members) => members
                     .iter()
                     .any(|member| walk(member, ctx, analysis, seen)),
@@ -522,9 +526,8 @@ mod schema {
                 return self.shaped(ty, shape);
             }
             match ty {
-                SapTy::Union(members) => {
-                    let mut flat = Vec::new();
-                    baml_type::json_inhabit::flatten_union(members, &mut flat);
+                SapTy::Union(_) => {
+                    let flat = ty.union_members();
                     self.union_schema(&flat)
                 }
                 SapTy::List(inner) => Ok(match self.analysis.status(inner) {
@@ -562,12 +565,18 @@ mod schema {
                     }
                     Ok(schema)
                 }
+                SapTy::Class(head, _)
+                    if let Some(kind) = class_media(self.ctx, head)
+                        && kind != baml_type::MediaKind::Generic =>
+                {
+                    Ok(media_schema(kind))
+                }
                 SapTy::Class(head, _) => self.reference(&DefId::Class(head.clone())),
                 SapTy::TypeAlias(head) => self.reference(&DefId::Alias(head.clone())),
                 SapTy::Int => Ok(json!({
                     "type": "integer",
-                    "minimum": baml_type::Int63::MIN.get(),
-                    "maximum": baml_type::Int63::MAX.get(),
+                    "minimum": baml_type::int::MIN,
+                    "maximum": baml_type::int::MAX,
                 })),
                 SapTy::Bigint => Ok(json!({ "type": "string", "pattern": BIGINT_PATTERN })),
                 SapTy::Float => Ok(json!({ "type": "number" })),
@@ -606,7 +615,6 @@ mod schema {
                         ),
                     }))
                 }
-                SapTy::Media(kind) => Ok(media_schema(*kind)),
                 _ => unreachable!("`{ty}` has no JSON form, so it is never emitted"),
             }
         }
@@ -873,6 +881,11 @@ mod schema {
         ctx.class_definitions.get(head)
     }
 
+    /// The media kind of the class `head`, if it implements `baml.media.Media`.
+    fn class_media(ctx: &SysOpContext, head: &::sys_types::DefKey) -> Option<baml_type::MediaKind> {
+        find_class_definition(ctx, head)?.media
+    }
+
     /// See [`find_class_definition`] — same contract, for enums.
     fn find_enum_definition<'a>(
         ctx: &'a SysOpContext,
@@ -958,6 +971,7 @@ mod schema {
                 alias: None,
                 body: sys_types::ClassDefinitionBody::Fields(fields),
                 stream_done: false,
+                media: None,
             }
         }
 
@@ -1037,8 +1051,8 @@ mod schema {
                     "prefixItems": [
                         {
                             "type": "integer",
-                            "minimum": baml_type::Int63::MIN.get(),
-                            "maximum": baml_type::Int63::MAX.get(),
+                            "minimum": baml_type::int::MIN,
+                            "maximum": baml_type::int::MAX,
                         },
                         { "type": "string" },
                     ],
@@ -1234,8 +1248,8 @@ mod schema {
                 schema["properties"]["capacity"],
                 json!({
                     "type": "integer",
-                    "minimum": baml_type::Int63::MIN.get(),
-                    "maximum": baml_type::Int63::MAX.get(),
+                    "minimum": baml_type::int::MIN,
+                    "maximum": baml_type::int::MAX,
                 })
             );
             assert_eq!(schema["$defs"]["pkg.Owner"]["description"], "A HYBRD user.");
@@ -1473,25 +1487,6 @@ impl io::IoClassReflectPackage for DefaultIoOps {
     }
 }
 
-impl io::IoClassReflectSession for DefaultIoOps {
-    fn _compile(
-        &self,
-        _heap: &Arc<BexHeap>,
-        _call_id: CallId,
-        _session: io::owned::reflect::Session,
-        _source: String,
-        _type_arg_0: ::sys_types::SapTy,
-        _ctx: &SysOpContext,
-    ) -> SysOpOutput<io::owned::reflect::CompileArtifact> {
-        // BexEngine intercepts Session compilation for the same reason as
-        // Package.compile: the concrete compiler is injected above sys_ops.
-        SysOpOutput::err(VmPanic::HostUnavailable {
-            resource: "runtime-compiler".to_string(),
-            message: "runtime compiler is not installed".to_string(),
-        })
-    }
-}
-
 impl io::IoNamespaceReflect for DefaultIoOps {}
 
 impl io::IoNamespaceFs for DefaultIoOps {
@@ -1540,6 +1535,18 @@ impl io::IoNamespaceFs for DefaultIoOps {
         _content: Vec<u8>,
         _ctx: &SysOpContext,
     ) -> SysOpOutput<()> {
+        SysOpOutput::err(VmPanic::HostUnavailable {
+            resource: "fs".into(),
+            message: "Operation not supported on this platform".into(),
+        })
+    }
+    fn make_temp_dir(
+        &self,
+        _heap: &Arc<BexHeap>,
+        _call_id: CallId,
+        _prefix: String,
+        _ctx: &SysOpContext,
+    ) -> SysOpOutput<String> {
         SysOpOutput::err(VmPanic::HostUnavailable {
             resource: "fs".into(),
             message: "Operation not supported on this platform".into(),
@@ -1644,20 +1651,6 @@ impl io::IoNamespaceFs for DefaultIoOps {
         _path: String,
         _ctx: &SysOpContext,
     ) -> SysOpOutput<String> {
-        SysOpOutput::err(VmPanic::HostUnavailable {
-            resource: "filesystem".to_string(),
-            message: "Operation not supported on this platform".to_string(),
-        })
-    }
-
-    fn write(
-        &self,
-        _h: &Arc<BexHeap>,
-        _c: CallId,
-        _path: String,
-        _content: String,
-        _ctx: &SysOpContext,
-    ) -> SysOpOutput<i64> {
         SysOpOutput::err(VmPanic::HostUnavailable {
             resource: "filesystem".to_string(),
             message: "Operation not supported on this platform".to_string(),
@@ -1970,31 +1963,7 @@ impl io::IoNamespaceIo for DefaultIoOps {
             message: "Operation not supported on this platform".to_string(),
         })
     }
-    fn println(
-        &self,
-        _h: &Arc<BexHeap>,
-        _c: CallId,
-        _s: String,
-        _ctx: &SysOpContext,
-    ) -> SysOpOutput<()> {
-        SysOpOutput::err(VmPanic::HostUnavailable {
-            resource: "stdio".to_string(),
-            message: "Operation not supported on this platform".to_string(),
-        })
-    }
     fn eprint(
-        &self,
-        _h: &Arc<BexHeap>,
-        _c: CallId,
-        _s: String,
-        _ctx: &SysOpContext,
-    ) -> SysOpOutput<()> {
-        SysOpOutput::err(VmPanic::HostUnavailable {
-            resource: "stdio".to_string(),
-            message: "Operation not supported on this platform".to_string(),
-        })
-    }
-    fn eprintln(
         &self,
         _h: &Arc<BexHeap>,
         _c: CallId,
@@ -2243,7 +2212,7 @@ impl io::IoNamespaceTime for DefaultIoOps {
 }
 
 impl io::IoClassRandomSystemRandom for DefaultIoOps {
-    fn random(
+    fn _random(
         &self,
         _h: &Arc<BexHeap>,
         _c: CallId,
@@ -2255,7 +2224,7 @@ impl io::IoClassRandomSystemRandom for DefaultIoOps {
             message: "Operation not supported on this platform".to_string(),
         })
     }
-    fn random_int(&self, _h: &Arc<BexHeap>, _c: CallId, _ctx: &SysOpContext) -> SysOpOutput<i64> {
+    fn _random_int(&self, _h: &Arc<BexHeap>, _c: CallId, _ctx: &SysOpContext) -> SysOpOutput<i64> {
         SysOpOutput::err(VmPanic::HostUnavailable {
             resource: "randomness".to_string(),
             message: "Operation not supported on this platform".to_string(),
@@ -2457,22 +2426,10 @@ impl IoSysOpsBuilder {
                 t.__glue_baml_io_print(heap, permit, args, ctx, call_id)
             })
         };
-        self.inner.baml_io_println = {
-            let t = instance.clone();
-            Arc::new(move |heap, permit, args, ctx, call_id| {
-                t.__glue_baml_io_println(heap, permit, args, ctx, call_id)
-            })
-        };
         self.inner.baml_io_eprint = {
-            let t = instance.clone();
-            Arc::new(move |heap, permit, args, ctx, call_id| {
-                t.__glue_baml_io_eprint(heap, permit, args, ctx, call_id)
-            })
-        };
-        self.inner.baml_io_eprintln = {
             let t = instance;
             Arc::new(move |heap, permit, args, ctx, call_id| {
-                t.__glue_baml_io_eprintln(heap, permit, args, ctx, call_id)
+                t.__glue_baml_io_eprint(heap, permit, args, ctx, call_id)
             })
         };
         self
@@ -2509,6 +2466,12 @@ impl IoSysOpsBuilder {
                 t.__glue_baml_fs_write_atomic(heap, permit, args, ctx, call_id)
             })
         };
+        self.inner.baml_fs_make_temp_dir = {
+            let t = instance.clone();
+            Arc::new(move |heap, permit, args, ctx, call_id| {
+                t.__glue_baml_fs_make_temp_dir(heap, permit, args, ctx, call_id)
+            })
+        };
         self.inner.baml_fs_lock = {
             let t = instance.clone();
             Arc::new(move |heap, permit, args, ctx, call_id| {
@@ -2543,12 +2506,6 @@ impl IoSysOpsBuilder {
             let t = instance.clone();
             Arc::new(move |heap, permit, args, ctx, call_id| {
                 t.__glue_baml_fs_read(heap, permit, args, ctx, call_id)
-            })
-        };
-        self.inner.baml_fs_write = {
-            let t = instance.clone();
-            Arc::new(move |heap, permit, args, ctx, call_id| {
-                t.__glue_baml_fs_write(heap, permit, args, ctx, call_id)
             })
         };
         self.inner.baml_fs_write_bytes = {
@@ -2825,18 +2782,16 @@ impl IoSysOpsBuilder {
         mut self,
         instance: Arc<dyn io::IoNamespaceRandom + Send + Sync + 'static>,
     ) -> Self {
-        self.inner.baml_random_rng_for_systemrandom_random = {
+        self.inner.baml_random_systemrandom__random = {
             let t = instance.clone();
             Arc::new(move |heap, permit, args, ctx, call_id| {
-                t.__glue_baml_random_rng_for_systemrandom_random(heap, permit, args, ctx, call_id)
+                t.__glue_baml_random_systemrandom__random(heap, permit, args, ctx, call_id)
             })
         };
-        self.inner.baml_random_rng_for_systemrandom_random_int = {
+        self.inner.baml_random_systemrandom__random_int = {
             let t = instance;
             Arc::new(move |heap, permit, args, ctx, call_id| {
-                t.__glue_baml_random_rng_for_systemrandom_random_int(
-                    heap, permit, args, ctx, call_id,
-                )
+                t.__glue_baml_random_systemrandom__random_int(heap, permit, args, ctx, call_id)
             })
         };
         self

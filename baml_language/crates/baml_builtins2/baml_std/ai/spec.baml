@@ -80,25 +80,19 @@ class PromptMessage {
 /// The rendered, provider-neutral prompt passed to clients. Roles split the
 /// prompt into messages and media remains structural until a provider lowers
 /// it to its wire format.
-class Prompt {
+rust class Prompt {
     /// Render the prompt as readable text. Message roles are emitted as headers.
-    function text(self) -> string throws never {
-        $rust_function
-    }
+    rust function text(self) -> string throws never
 
     /// Return the ordered chat messages used by provider request builders.
-    //baml:mut_vm
-    function messages(self) -> PromptMessage[] throws never {
-        $rust_function
-    }
+    //rust:gc
+    rust function messages(self) -> PromptMessage[] throws never
 
     implements baml.ToString {
         function to_string(self) -> string throws never {
             self.text()
         }
     }
-
-    @@rust_type("Prompt")
 }
 
 /// Standalone tagged prompt constructor. The returned closure renders a
@@ -200,9 +194,4 @@ class FunctionSpec<Out> {
     function requested_model(self) -> string {
         self.default_client.requested_model()
     }
-
-    // NOTE: `client` is a keyword, so the default client is read as the
-    // `default_client` field rather than a `client()` getter. Holding an
-    // eager value is safe because client construction is pure — credentials
-    // resolve from the environment at request time, never in `new()`.
 }

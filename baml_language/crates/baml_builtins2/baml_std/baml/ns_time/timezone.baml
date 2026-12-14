@@ -70,16 +70,16 @@ class TimeZoneOffset {
     ///
     /// - `baml.errors.InvalidArgument` if the signs differ, or the result
     ///   exceeds ±24 hours.
-    ///
-    /// # Panics
-    ///
-    /// - `baml.panics.IntegerOverflow` if `hours` or `minutes` is so large that
-    ///   converting it to nanoseconds overflows `int`. The range check happens
-    ///   after that conversion, so it never sees these.
     function new(hours: int, minutes: int) -> TimeZoneOffset throws root.errors.InvalidArgument {
         if ((hours > 0 && minutes < 0) || (hours < 0 && minutes > 0)) {
             throw root.errors.InvalidArgument {
                 message: "TimeZoneOffset.new: hours and minutes must carry the same sign",
+            };
+        }
+        // Checked before the conversion below, whose `*` would wrap.
+        if (hours > 24 || hours < -24 || minutes > 1440 || minutes < -1440) {
+            throw root.errors.InvalidArgument {
+                message: "TimeZoneOffset out of range: must be within ±24 hours",
             };
         }
         let nanoseconds = (hours * 60 + minutes) * 60 * 1000000000;
@@ -157,11 +157,25 @@ class TimeZoneOffset {
     /// # Throws
     ///
     /// - `baml.errors.InvalidArgument` if the duration exceeds ±24 hours.
-    //baml:mut_vm
     function from_duration(duration: Duration) -> TimeZoneOffset
         throws root.errors.InvalidArgument
     {
-        $rust_function
+        let ns = duration._nanoseconds;
+        if (ns < -86400000000000n || ns > 86400000000000n) {
+            throw root.errors.InvalidArgument {
+                message: "TimeZoneOffset out of range: must be within ±24 hours",
+            };
+        }
+        let offset_ns = ns.to_int() catch (_) {
+            root.errors.InvalidArgument => {
+                throw root.errors.InvalidArgument {
+                    message: "TimeZoneOffset out of range: must be within ±24 hours",
+                };
+            },
+        };
+        TimeZoneOffset {
+            _nanoseconds: offset_ns,
+        }
     }
 
     /// The offset as a `Duration` east of UTC; negative west of it. Exact, and
@@ -204,9 +218,9 @@ class TimeZoneOffset {
 /// - `baml.panics.HostUnavailable` if the host provides no timezone database at
 ///   all. Nothing the caller could have done differently, so it takes the panic
 ///   channel rather than the error one.
-function system_timezone() -> string throws root.errors.Io {
-    $rust_io_function
-}
+//baml:effects Clock
+//rust:async
+rust "std_time" function system_timezone() -> string throws root.errors.Io
 
 /// (internal) Resolves an IANA identifier to its offset (in nanoseconds) at the
 /// absolute time `at_ns` (nanoseconds since the Unix epoch), using the host's
@@ -229,12 +243,10 @@ function system_timezone() -> string throws root.errors.Io {
 /// # Panics
 ///
 /// - `baml.panics.HostUnavailable` if timezone data is unavailable. `throws
-///   never` still holds: this is the panic channel, not the error one, which is
-///   exactly what `//baml:fallible` marks.
-//baml:fallible
-function _tz_offset_at(timezone: string, at_ns: bigint) -> int? throws never {
-    $rust_io_function
-}
+///   never` still holds: this is the panic channel, not the error one.
+//baml:effects Clock
+//rust:async
+rust "std_time" function _tz_offset_at(timezone: string, at_ns: bigint) -> int? throws never
 
 /// (internal) Locates a civil ("wall-clock") reading in an IANA timezone,
 /// producing an absolute time. The lookup behind `PlainDateTime.to_zoned`.
@@ -264,8 +276,10 @@ function _tz_offset_at(timezone: string, at_ns: bigint) -> int? throws never {
 /// # Panics
 ///
 /// - `baml.panics.HostUnavailable` if timezone data is unavailable.
-function _tz_to_instant(timezone: string, civil_ns: bigint, disambiguation: string) -> bigint?
-    throws root.errors.Io
-{
-    $rust_io_function
-}
+//baml:effects Clock
+//rust:async
+rust "std_time" function _tz_to_instant(
+    timezone: string,
+    civil_ns: bigint,
+    disambiguation: string,
+) -> bigint? throws root.errors.Io

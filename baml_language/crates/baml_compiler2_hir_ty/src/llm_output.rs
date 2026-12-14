@@ -116,7 +116,7 @@ impl JsonDefs<DeclName> for CompilerDefs<'_> {
         let DeclRef::Source(class) = crate::layout::class_ref_of(self.db, head).ok_or(())? else {
             return Err(());
         };
-        // A `@@rust_type` class or a capability is built only by the runtime.
+        // A `rust class` or a capability is built only by the runtime.
         if crate::layout::class_crossing(self.db, DeclRef::Source(class)).runtime_owned() {
             return Ok(JsonClass::RuntimeOwned);
         }
@@ -158,9 +158,18 @@ impl JsonDefs<DeclName> for CompilerDefs<'_> {
         RuntimeTy::try_from(&crate::layout::alias_value(self.db, alias)).map_err(|_| ())
     }
 
+    /// A `baml.media` class is media, whose JSON form is its own.
+    fn media(&self, head: &DeclName) -> bool {
+        baml_type::compiler_aliases::media_class(
+            baml_compiler2_hir::package::lang_roots(self.db),
+            head,
+        )
+        .is_some()
+    }
+
     fn opaque(&self, ty: &RuntimeTy<DeclName>) -> Result<JsonStatus, ()> {
         match ty {
-            RuntimeTy::Media(_) => Ok(JsonStatus::Json),
+            RuntimeTy::Class(..) => Ok(JsonStatus::Json),
             _ => Err(()),
         }
     }
@@ -183,9 +192,8 @@ impl Walk<'_, '_> {
         aliases: &mut FxHashSet<DeclName>,
     ) -> RuntimeTy<DeclName> {
         match ty {
-            RuntimeTy::Union(members) => {
-                let mut flat = Vec::new();
-                baml_type::json_inhabit::flatten_union(members, &mut flat);
+            RuntimeTy::Union(_) => {
+                let flat = ty.union_members();
                 let mut kept = Vec::new();
                 for member in flat {
                     match self.json.status(member) {
@@ -253,7 +261,7 @@ impl Walk<'_, '_> {
                 }
             }
             RuntimeTy::Class(head, args) => {
-                if !seen.insert(ty.clone()) {
+                if !seen.insert(ty.clone()) || matches!(self.defs.shape(ty), Ok(Some(_))) {
                     return;
                 }
                 let Ok(JsonClass::Fields(fields)) = self.defs.class(head, args) else {
@@ -275,9 +283,8 @@ impl Walk<'_, '_> {
     /// `null` as written.
     fn only_null(&self, ty: &RuntimeTy<DeclName>, aliases: &mut FxHashSet<DeclName>) -> bool {
         match ty {
-            RuntimeTy::Union(members) => {
-                let mut flat = Vec::new();
-                baml_type::json_inhabit::flatten_union(members, &mut flat);
+            RuntimeTy::Union(_) => {
+                let flat = ty.union_members();
                 flat.iter().any(|member| member.is_null())
                     && flat.iter().any(|member| !member.is_null())
                     && flat

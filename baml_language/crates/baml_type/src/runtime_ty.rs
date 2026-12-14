@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::{
-    DeclName, Freshness, Head, Interface, Name, NotRuntimeTy, RuntimeFunctionParamTy,
+    DefaultCompilerHead, Freshness, Head, Interface, Name, NotRuntimeTy, RuntimeFunctionParamTy,
     RuntimeInterface, RuntimeTy, Ty, TypeName,
 };
 
@@ -32,11 +32,6 @@ impl<N: Clone> RuntimeTy<N> {
     /// `int` with default attributes.
     pub fn int() -> Self {
         RuntimeTy::Int
-    }
-
-    /// `bigint` with default attributes.
-    pub fn bigint() -> Self {
-        RuntimeTy::Bigint
     }
 
     /// `float` with default attributes.
@@ -146,7 +141,6 @@ impl<N: Clone> RuntimeTy<N> {
             | RuntimeTy::String
             | RuntimeTy::Bool
             | RuntimeTy::Uint8Array
-            | RuntimeTy::Media(..)
             | RuntimeTy::Literal(..)
             | RuntimeTy::Class(..)
             | RuntimeTy::Interface(..)
@@ -180,7 +174,6 @@ impl<N: Clone> RuntimeTy<N> {
             | RuntimeTy::String
             | RuntimeTy::Bool
             | RuntimeTy::Uint8Array
-            | RuntimeTy::Media(..)
             | RuntimeTy::Literal(..)
             | RuntimeTy::Class(..)
             | RuntimeTy::Interface(..)
@@ -203,6 +196,25 @@ impl<N: Clone> RuntimeTy<N> {
     /// True if this is a union that includes `null` — i.e. an optional type.
     pub fn is_nullable_union(&self) -> bool {
         matches!(self, RuntimeTy::Union(members) if members.iter().any(RuntimeTy::is_null))
+    }
+
+    /// The members of this type: a union's, with nested unions spliced in
+    /// place, and any other type as its own one member. Nothing is dropped
+    /// or reordered.
+    pub fn union_members(&self) -> Vec<&RuntimeTy<N>> {
+        fn splice<'t, N: Clone>(ty: &'t RuntimeTy<N>, out: &mut Vec<&'t RuntimeTy<N>>) {
+            match ty {
+                RuntimeTy::Union(members) => {
+                    for member in members {
+                        splice(member, out);
+                    }
+                }
+                _ => out.push(ty),
+            }
+        }
+        let mut out = Vec::new();
+        splice(self, &mut out);
+        out
     }
 
     // --- Transforms ---
@@ -296,7 +308,7 @@ impl<N: Clone + crate::HeadDisplay> std::fmt::Display for RuntimeTy<N> {
 /// to keep opaque. Built per package by the compiler (see
 /// `baml_compiler2_mir::resolved_aliases_for_package`).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedAliases<N: Head = DeclName> {
+pub struct ResolvedAliases<N: Head = DefaultCompilerHead> {
     pub aliases: HashMap<N, Ty<N>>,
     pub recursive: HashSet<N>,
 }
@@ -366,7 +378,6 @@ pub fn lower_to_runtime<N: Head>(
         Ty::Bool => RuntimeTy::Bool,
         Ty::Null => RuntimeTy::Null,
         Ty::Uint8Array => RuntimeTy::Uint8Array,
-        Ty::Media(kind) => RuntimeTy::Media(*kind),
 
         // Named types
         Ty::Class(qtn, type_args) => RuntimeTy::Class(qtn.clone(), lower_vec(type_args, resolved)?),
@@ -573,7 +584,6 @@ fn ty_has_cycle<N: Head>(
         | Ty::Bool
         | Ty::Null
         | Ty::Uint8Array
-        | Ty::Media(..)
         | Ty::Literal(..)
         | Ty::Enum(..)
         | Ty::EnumVariant(..)

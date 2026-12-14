@@ -792,6 +792,23 @@ fn render_describe_function_with_docstring() {
     insta::assert_snapshot!(output);
 }
 
+#[test]
+fn describe_shows_what_calling_a_function_can_do() {
+    let db = make_db(&[(
+        "io.baml",
+        "function load(p: string) -> string {\n    baml.fs.read(p)\n}\n\nfunction apply(cb: () -> int) -> int {\n    cb()\n}\n",
+    )]);
+    let files = baml_compiler2_hir::compiler2_all_files(&db);
+    for (name, effects) in [
+        ("load", "effects: FsRead"),
+        ("apply", "effects: whatever `cb` does"),
+    ] {
+        let descs = baml_ide::describe(&db, package(&db), &files, name);
+        let output = capture_description(&db, &descs[0], 30);
+        assert_eq!(output.lines().nth(1), Some(effects), "{output}");
+    }
+}
+
 // ── Dot-notation describe_by_definition tests ───────────────────────────────
 
 #[test]
@@ -1388,7 +1405,7 @@ fn describe_user_method_drill_in_shows_body() {
 }
 
 /// Drilling into a builtin method (`string.length`, via the alias) resolves and
-/// shows the signature, with the native body elided.
+/// shows its bodiless signature.
 #[test]
 fn describe_builtin_method_drill_in_via_alias() {
     let db = simple_project();
@@ -1396,10 +1413,6 @@ fn describe_builtin_method_drill_in_via_alias() {
     assert!(
         output.contains("function length(self) -> int"),
         "expected resolved builtin method signature:\n{output}"
-    );
-    assert!(
-        !output.contains("$rust_function"),
-        "native body marker must not appear:\n{output}"
     );
     assert!(
         !output.starts_with("NOT FOUND") && !output.starts_with("NO DESCRIPTION"),
@@ -1561,7 +1574,7 @@ fn render_describe_methods_respect_budget() {
     // every impl the class falls under, rustdoc parity — is part of it). What
     // the test pins is the *property* the helper checks — the hinted budget
     // is minimal and renders everything.
-    assert_eq!(assert_reported_budget_is_minimum(&db, &descs[0], 5), 131);
+    assert_eq!(assert_reported_budget_is_minimum(&db, &descs[0], 5), 132);
 }
 
 #[test]
@@ -1891,6 +1904,12 @@ fn render_keyword_as() {
 }
 
 #[test]
+fn render_keyword_upcast() {
+    let output = capture_keyword("upcast");
+    insta::assert_snapshot!(output);
+}
+
+#[test]
 fn render_keyword_projection() {
     let output = capture_keyword("projection");
     insta::assert_snapshot!(output);
@@ -1940,15 +1959,15 @@ fn dispatch_keyword_interfaces() {
 }
 
 #[test]
-fn dispatch_keyword_google_ai_documents_enterprise_vertex_delegation() {
+fn dispatch_keyword_google_ai_documents_gemini_client() {
     let db = simple_project();
     let output = describe_via_dispatch(&db, "google-ai");
     assert!(
         output.contains("Google AI Studio API")
             && output.contains("gemini-3.5-flash")
-            && output.contains("GOOGLE_GENAI_USE_ENTERPRISE=true")
-            && output.contains("passthrough to the `vertex-ai` backend"),
-        "google-ai documentation must explain enterprise delegation to Vertex AI:\n{output}"
+            && output.contains("GOOGLE_API_KEY")
+            && output.contains("google.GeminiClient.new"),
+        "google-ai documentation must explain the Gemini Developer API client:\n{output}"
     );
 }
 
@@ -1959,7 +1978,7 @@ fn dispatch_keyword_vertex_ai_documents_google_cloud_setup() {
     assert!(
         output.contains("Google Cloud Vertex AI")
             && output.contains("gemini-3.1-pro-preview")
-            && output.contains("location \"global\"")
+            && output.contains("location = \"global\"")
             && output.contains("GOOGLE_CLOUD_PROJECT")
             && output.contains("Application Default Credentials"),
         "vertex-ai documentation must explain Google Cloud setup:\n{output}"

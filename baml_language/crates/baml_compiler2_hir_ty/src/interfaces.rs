@@ -8,7 +8,6 @@
 //! block, and interface `A <: B` iff `B` is in `A`'s `requires` closure — there is no
 //! shape-matching escape hatch.
 
-mod coherence;
 mod impl_rules;
 
 use baml_base::{Literal, Name};
@@ -19,10 +18,10 @@ use baml_type::{
     pattern_overlap::TypeVarBoundsMap,
     unify::{AliasEquivCtx, TypeBindings, contains_bound_typevar},
 };
-pub use coherence::*;
 pub use impl_rules::*;
 use rustc_hash::FxHashSet;
 
+pub use crate::coherence::{CoherenceViolation, package_coherence_diagnostics};
 use crate::{diagnostics::TirTypeError, lower::qualify_def};
 
 pub type AssociatedBindings = Vec<(Name, Ty)>;
@@ -1507,27 +1506,6 @@ pub fn type_generic_bound_errors(
     errors
 }
 
-pub(crate) fn map_key_is_hashable(
-    db: &dyn baml_compiler2_hir::Db,
-    facts: &crate::facts::Facts<'_>,
-    key: &Ty,
-) -> bool {
-    use baml_type::normalize::TypeContext as _;
-    if key.as_lowering_ty().contains_error() {
-        return true;
-    }
-    let Some(root) = baml_compiler2_hir::package::lang_roots(db).get(baml_base::LangPackage::Baml)
-    else {
-        return false;
-    };
-    let bound = baml_type::Interface::new(
-        DeclName::in_root(root, Vec::new(), Name::new("Hash")),
-        Box::new([]),
-        Box::new([]),
-    );
-    normalized_arg_implements_bound(facts, &facts.normalize(key), &bound)
-}
-
 fn collect_type_generic_bound_errors<'db>(
     db: &'db dyn baml_compiler2_hir::Db,
     facts: &crate::facts::Facts<'db>,
@@ -1815,7 +1793,7 @@ pub fn determine_member_interface_with_facts(
     let explicit = match explicit_interface {
         None => None,
         Some(iface_ty) => {
-            let iface_ty = projection_expand_aliases(facts, iface_ty);
+            let iface_ty = facts.unfold_alias(iface_ty, 64);
             match iface_ty.as_interface() {
                 Some(interface) => Some(interface),
                 None if projection_poisoned(&iface_ty) => {
@@ -1929,7 +1907,7 @@ fn determine_interface<'db>(
             container: AssocContainer::Interface(qualifier.name.clone()),
         };
     }
-    let base = projection_expand_aliases(facts, base.clone());
+    let base = facts.unfold_alias(base.clone(), 64);
     match &base {
         Ty::Interface(qtn, args, assoc) => {
             let root = baml_type::Interface::new(qtn.clone(), args.clone(), assoc.clone());
@@ -1977,7 +1955,6 @@ fn determine_interface<'db>(
         | Ty::Bool
         | Ty::Null
         | Ty::Uint8Array
-        | Ty::Media(..)
         | Ty::Literal(..)
         | Ty::Unknown
         | Ty::Union(..)
@@ -2476,21 +2453,6 @@ fn concrete_realized_interface(
         generics: qualifier.generics.clone(),
         associated_types: view.associated_types,
     })
-}
-
-/// Expand a top-level alias chain, bounded against cycles.
-fn projection_expand_aliases(facts: &crate::facts::Facts<'_>, mut ty: Ty) -> Ty {
-    use baml_type::normalize::TypeContext as _;
-    for _ in 0..64 {
-        let Ty::TypeAlias(qtn) = &ty else {
-            return ty;
-        };
-        match facts.alias_def(qtn) {
-            Some(expanded) => ty = expanded,
-            None => return ty,
-        }
-    }
-    ty
 }
 
 /// Whether `qtn` declares `member` in `ns` — [`interface_declared_kind`]

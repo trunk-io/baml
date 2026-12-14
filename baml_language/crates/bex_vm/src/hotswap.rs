@@ -59,7 +59,7 @@ fn is_generic(function: &Function) -> bool {
 fn swappable_target(vm: &BexVm, target: HeapPtr) -> Result<HeapPtr, String> {
     let (ptr, function) = function_behind(vm, target).expect("a function cell holds a function");
     let name = function.name();
-    if !matches!(function.kind, FunctionKind::Bytecode) || function.compiled_body.is_some() {
+    if !matches!(function.kind, FunctionKind::Bytecode) {
         return Err(format!("`{name}` does not run as bytecode"));
     }
     if matches!(function.body_meta, Some(FunctionMeta::Llm))
@@ -671,6 +671,7 @@ impl BexVm {
     /// own body. Installs nothing: the patch waits on this VM, previewed, for
     /// its initializers and [`Self::hotswap_queue`]. Returns how many
     /// initializers it has.
+    #[allow(clippy::too_many_arguments)]
     pub fn hotswap_prepare_patch(
         &mut self,
         live: HeapPtr,
@@ -679,6 +680,7 @@ impl BexVm {
         applied: &DeclFingerprints,
         fingerprints: &DeclFingerprints,
         dependencies: &IndexMap<String, HeapPtr>,
+        mount_digests: &[(baml_linker_types::Digest, HeapPtr)],
     ) -> Result<usize, Vec<String>> {
         let vm = self;
         let classification = classify(baseline, fingerprints);
@@ -705,10 +707,9 @@ impl BexVm {
             objects: Objects::Own(Box::new([])),
             surface: ExportSurface::Compiled(artifact.interface_blob.clone()),
             init: None,
-            test_init: None,
             diagnostics: artifact.diagnostics.clone(),
-            session: None,
             metadata: artifact.emitted.record.metadata.clone(),
+            build_id: None,
         };
         let patched = vm.alloc(Object::Package(Box::new(patched)));
         // A client that differs from the build is built only when it changed
@@ -733,6 +734,7 @@ impl BexVm {
             patched,
             LoadTarget::Patch(&plan),
             &artifact.emitted,
+            mount_digests,
             &commits,
         )
         .map_err(|error| {

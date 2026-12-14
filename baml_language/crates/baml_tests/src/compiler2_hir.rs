@@ -666,12 +666,12 @@ mod tests {
     }
 
     #[test]
-    fn type_and_client_names_collide_across_files() {
+    fn type_and_global_names_collide_across_files() {
         let mut db = make_db();
         let _type_file = db.file("types.baml", "type Backend = string");
         let _client_file = db.file(
             "clients.baml",
-            r#"client Backend = openai.ResponsesClient.new(model = "gpt-4o-mini");"#,
+            r#"const Backend = openai.ResponsesClient.new(model = "gpt-4o-mini");"#,
         );
 
         let ns_id = NamespaceId::new(&db, db.workspace_root().unwrap(), vec![]);
@@ -681,9 +681,9 @@ mod tests {
             ns.conflicts()[0]
                 .entries
                 .iter()
-                .map(|entry| entry.definition.source_kind_name(&db))
+                .map(|entry| entry.definition.kind_name())
                 .collect::<std::collections::HashSet<_>>(),
-            std::collections::HashSet::from(["type", "client"])
+            std::collections::HashSet::from(["type", "const"])
         );
     }
 
@@ -1484,22 +1484,104 @@ function foo(user: User) -> string {
     }
 
     #[test]
-    fn builtin_only_rust_function_is_rejected_in_user_file() {
-        use baml_compiler2_hir::diagnostic::Hir2Diagnostic;
+    fn user_rust_items_are_allowed_while_builtin_and_baml_runtime_remain_rejected() {
+        use baml_base::RustPayloadKind;
+        use baml_compiler_diagnostics::DiagnosticId;
+        use baml_compiler2_hir::{
+            diagnostic::Hir2Diagnostic,
+            item_data::{class_data, file_classes},
+        };
 
         let mut db = make_db();
         let file = db.file(
-            "user_rust_fn.baml",
-            "function deep_copy<T>(value: T) -> T {\n  $rust_function\n}",
+            "user_rust_items.baml",
+            r#"
+class MyError {
+    msg string
+}
+
+rust class ForeignHandle {}
+
+rust function deep_copy<T>(value: T) -> T throws MyError
+
+rust function bad_default(x: int = 1) -> int
+
+rust "baml_runtime" function reserved_fn() -> int
+
+rust "baml_runtime" class ReservedClass {}
+
+builtin function intrinsic_fn() -> int
+"#,
         );
 
+        let file_id = file.file_id(&db);
         let index = file_semantic_index(&db, file);
-        assert!(index.diagnostics().iter().any(|diag| {
-            matches!(
+
+        // `rust class` and `rust function` are unlocked in ordinary packages.
+        assert!(
+            !index.diagnostics().iter().any(|diag| matches!(
                 diag,
-                Hir2Diagnostic::BuiltinOnlySyntax { feature, .. } if feature == "$rust_function"
-            )
-        }));
+                Hir2Diagnostic::BuiltinOnlySyntax { feature, .. }
+                    if feature == "rust function" || feature == "rust class"
+            )),
+            "user rust function/class must be allowed: {:#?}",
+            index.diagnostics()
+        );
+
+        // Non-stdlib `rust class`es are forced to `RustPayloadKind::Foreign`.
+        let handle_loc = *file_classes(&db, file)
+            .iter()
+            .find(|&&loc| class_data(&db, loc).name.as_str() == "ForeignHandle")
+            .expect("ForeignHandle");
+        assert_eq!(
+            class_data(&db, handle_loc).rust_type,
+            Some(RustPayloadKind::Foreign)
+        );
+
+        // `builtin function` remains strictly stdlib-only.
+        assert!(index.diagnostics().iter().any(|diag| matches!(
+            diag,
+            Hir2Diagnostic::BuiltinOnlySyntax { feature, .. } if feature == "builtin function"
+        )));
+
+        let rendered: Vec<_> = index
+            .diagnostics()
+            .iter()
+            .map(|d| d.to_diagnostic(file_id))
+            .collect();
+
+        // `rust "baml_runtime"` is rejected with E0193 on both functions and classes.
+        let baml_runtime_errors: Vec<_> = rendered
+            .iter()
+            .filter(|d| d.id == DiagnosticId::InvalidRustCrateName)
+            .collect();
+        assert_eq!(
+            baml_runtime_errors.len(),
+            2,
+            "expected E0193 for both `rust \"baml_runtime\"` items: {rendered:#?}"
+        );
+        assert!(
+            baml_runtime_errors
+                .iter()
+                .all(|d| d.message.contains("baml_runtime")),
+            "{baml_runtime_errors:#?}"
+        );
+
+        // Parameter defaults on user `rust function` remain rejected with E0191.
+        assert!(
+            rendered
+                .iter()
+                .any(|d| d.id == DiagnosticId::RustFunctionDefault),
+            "expected E0191 on defaulted rust function param: {rendered:#?}"
+        );
+
+        // Stdlib-only throws whitelist is lifted for user `rust function`s (`throws MyError`).
+        assert!(
+            !rendered
+                .iter()
+                .any(|d| d.id == DiagnosticId::ThrowsContractViolation),
+            "user rust function should allow user error types in throws: {rendered:#?}"
+        );
     }
 
     #[test]
@@ -2174,7 +2256,7 @@ implements MyIface for MyClass {
 
 function MyTemplate(x: string) -> string { `${x}` }
 
-client MyClient = openai.ResponsesClient.new(model = "gpt-4o-mini");
+const MyClient = openai.ResponsesClient.new(model = "gpt-4o-mini");
 
 function target() -> int { 1 }
 "##;
@@ -2233,8 +2315,7 @@ function target() -> int { 1 }
             "MyTemplate"
         );
 
-        // `client Name = <expr>;` desugars to a top-level let, so its name
-        // span comes from the let source map, not a client item query.
+        // A global name span comes from the let source map.
         let find_let = |name: &str| {
             *item_data::file_lets(&db, file)
                 .iter()
@@ -2271,6 +2352,243 @@ function target() -> int { 1 }
             Some("Free impl docs.")
         );
     }
+
+    #[test]
+    fn rust_crate_inheritance_and_effective_crates() {
+        use baml_base::{RustDirective, RustDirectives};
+        use baml_compiler2_hir::item_data::{class_data, file_classes, function_data};
+
+        let mut db = make_db();
+        let file = db.file(
+            "crates.baml",
+            r#"
+//rust:async
+rust "http" function top_get(url: string) -> string
+
+//rust:gc
+rust function top_bare() -> int
+
+builtin function top_intrinsic() -> int
+
+rust "http" class Response {
+    rust function status(self) -> int
+    //rust:async
+    rust function new() -> Response
+    rust "net" function dial() -> int
+    rust "http" function explicit_match(self) -> int
+    function baml_helper(self) -> int {
+        1
+    }
+}
+
+rust class BareClass {
+    rust function bare_self(self) -> int
+    rust "default" function explicit_default_self(self) -> int
+    rust "other" function static_override() -> int
+}
+
+class PlainClass {
+    rust "http" function plain_self(self) -> int
+    rust function plain_bare(self) -> int
+}
+"#,
+        );
+
+        let find_class = |name: &str| {
+            let loc = *file_classes(&db, file)
+                .iter()
+                .find(|&&loc| class_data(&db, loc).name.as_str() == name)
+                .unwrap_or_else(|| panic!("missing class {name}"));
+            class_data(&db, loc)
+        };
+
+        assert_eq!(find_class("Response").rust_crate.as_deref(), Some("http"));
+        assert_eq!(find_class("BareClass").rust_crate, None);
+        assert_eq!(find_class("PlainClass").rust_crate, None);
+
+        let top_get = function_data(&db, find_function_loc(&db, file, "top_get"));
+        assert_eq!(top_get.rust_crate.as_deref(), Some("http"));
+        assert_eq!(
+            top_get.directives,
+            RustDirectives::NONE.with(RustDirective::Async)
+        );
+
+        let top_bare = function_data(&db, find_function_loc(&db, file, "top_bare"));
+        assert_eq!(top_bare.rust_crate, None);
+        assert_eq!(
+            top_bare.directives,
+            RustDirectives::NONE.with(RustDirective::Gc)
+        );
+
+        let top_intrinsic = function_data(&db, find_function_loc(&db, file, "top_intrinsic"));
+        assert_eq!(top_intrinsic.rust_crate, None);
+        assert_eq!(top_intrinsic.directives, RustDirectives::NONE);
+
+        // Class -> method inheritance on `rust "http" class Response`
+        let status = function_data(&db, find_method_loc(&db, file, "Response", "status"));
+        assert_eq!(status.rust_crate.as_deref(), Some("http"));
+
+        let new_fn = function_data(&db, find_method_loc(&db, file, "Response", "new"));
+        assert_eq!(new_fn.rust_crate.as_deref(), Some("http"));
+        assert!(new_fn.directives.has(RustDirective::Async));
+
+        let dial = function_data(&db, find_method_loc(&db, file, "Response", "dial"));
+        assert_eq!(dial.rust_crate.as_deref(), Some("net"));
+
+        let explicit_match = function_data(
+            &db,
+            find_method_loc(&db, file, "Response", "explicit_match"),
+        );
+        assert_eq!(explicit_match.rust_crate.as_deref(), Some("http"));
+
+        // Plain BAML method inside a `rust "<crate>" class` must NOT inherit `rust_crate`.
+        let baml_helper = function_data(&db, find_method_loc(&db, file, "Response", "baml_helper"));
+        assert_eq!(baml_helper.rust_crate, None);
+
+        // Bare `rust class` methods
+        assert_eq!(
+            function_data(&db, find_method_loc(&db, file, "BareClass", "bare_self")).rust_crate,
+            None
+        );
+        assert_eq!(
+            function_data(
+                &db,
+                find_method_loc(&db, file, "BareClass", "explicit_default_self")
+            )
+            .rust_crate
+            .as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            function_data(
+                &db,
+                find_method_loc(&db, file, "BareClass", "static_override")
+            )
+            .rust_crate
+            .as_deref(),
+            Some("other")
+        );
+
+        // Plain class with `rust "<crate>"` methods
+        assert_eq!(
+            function_data(&db, find_method_loc(&db, file, "PlainClass", "plain_self"))
+                .rust_crate
+                .as_deref(),
+            Some("http")
+        );
+        assert_eq!(
+            function_data(&db, find_method_loc(&db, file, "PlainClass", "plain_bare")).rust_crate,
+            None
+        );
+
+        // Ensure NONE of the valid crate names or allowed self/static combinations emitted
+        // `InvalidRustCrateName` or `RustMethodCrateMismatch`.
+        let file_id = file.file_id(&db);
+        let index = file_semantic_index(&db, file);
+        let crate_diags: Vec<_> = index
+            .diagnostics()
+            .iter()
+            .map(|d| d.to_diagnostic(file_id))
+            .filter(|d| {
+                matches!(
+                    d.id,
+                    baml_compiler_diagnostics::DiagnosticId::InvalidRustCrateName
+                        | baml_compiler_diagnostics::DiagnosticId::RustMethodCrateMismatch
+                )
+            })
+            .collect();
+        assert!(
+            crate_diags.is_empty(),
+            "unexpected crate diagnostics: {crate_diags:#?}"
+        );
+    }
+
+    #[test]
+    fn rust_crate_validation_and_self_method_override_errors() {
+        use baml_compiler_diagnostics::DiagnosticId;
+
+        let mut db = make_db();
+        let file = db.file(
+            "bad_crates.baml",
+            r#"
+rust "" function empty_crate() -> int
+rust "Http" function upper_crate() -> int
+rust "123abc" function digit_start() -> int
+rust "my-crate" function hyphen_crate() -> int
+rust "_leading" function underscore_start() -> int
+rust "a_b_1" function valid_crate() -> int
+
+rust "Bad-Class" class BadClass {}
+
+rust "http" class HttpClient {
+    rust "net" function bad_self(self) -> int
+    rust "default" function bad_default_self(self) -> int
+    rust "http" function matching_self(self) -> int
+    rust "net" function ok_static() -> int
+}
+
+rust class DefaultClient {
+    rust "http" function bad_override_on_bare(self) -> int
+    rust "default" function ok_explicit_default(self) -> int
+    rust "http" function ok_static_on_bare() -> int
+}
+
+class PlainHost {
+    rust "http" function ok_self_on_plain(self) -> int
+}
+"#,
+        );
+
+        let file_id = file.file_id(&db);
+        let index = file_semantic_index(&db, file);
+        let diags: Vec<_> = index
+            .diagnostics()
+            .iter()
+            .map(|d| d.to_diagnostic(file_id))
+            .collect();
+
+        let invalid_crate: Vec<_> = diags
+            .iter()
+            .filter(|d| d.id == DiagnosticId::InvalidRustCrateName)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(
+            invalid_crate.len(),
+            6,
+            "expected 6 InvalidRustCrateName diagnostics, got: {invalid_crate:#?}"
+        );
+        assert!(invalid_crate.iter().any(|m| m.contains("``")));
+        assert!(invalid_crate.iter().any(|m| m.contains("`Http`")));
+        assert!(invalid_crate.iter().any(|m| m.contains("`123abc`")));
+        assert!(invalid_crate.iter().any(|m| m.contains("`my-crate`")));
+        assert!(invalid_crate.iter().any(|m| m.contains("`_leading`")));
+        assert!(invalid_crate.iter().any(|m| m.contains("`Bad-Class`")));
+        assert!(!invalid_crate.iter().any(|m| m.contains("`a_b_1`")));
+
+        let mismatches: Vec<_> = diags
+            .iter()
+            .filter(|d| d.id == DiagnosticId::RustMethodCrateMismatch)
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(
+            mismatches.len(),
+            3,
+            "expected 3 RustMethodCrateMismatch diagnostics, got: {mismatches:#?}"
+        );
+        assert!(mismatches.iter().any(|m| {
+            m.contains("HttpClient.bad_self") && m.contains("`net`") && m.contains("`http`")
+        }));
+        assert!(mismatches.iter().any(|m| {
+            m.contains("HttpClient.bad_default_self")
+                && m.contains("`default`")
+                && m.contains("`http`")
+        }));
+        assert!(mismatches.iter().any(|m| {
+            m.contains("DefaultClient.bad_override_on_bare")
+                && m.contains("`http`")
+                && m.contains("`default`")
+        }));
+    }
 }
 
 /// Package aggregation order, package-interface artifacts, and the body-owner
@@ -2279,7 +2597,7 @@ function target() -> int { 1 }
 mod item_layer {
     use baml_artifact::ArtifactKind;
     use baml_base::Name;
-    use baml_compiler2_hir_ty::package_interface::WireInterface;
+    use baml_compiler2_hir_ty::package_interface::BcuMeta;
     use baml_db::ProjectDatabase;
 
     use crate::engine::TestDbExt;
@@ -2357,9 +2675,8 @@ mod item_layer {
         let interface = baml_compiler2_hir_ty::package_interface::export_interface(&db, package_id);
         let artifact = baml_artifact::encode(ArtifactKind::PackageInterface, &interface)
             .expect("package interface encodes");
-        let decoded: WireInterface =
-            baml_artifact::decode(ArtifactKind::PackageInterface, &artifact)
-                .expect("current package interface decodes");
+        let decoded: BcuMeta = baml_artifact::decode(ArtifactKind::PackageInterface, &artifact)
+            .expect("current package interface decodes");
         let declaration_order: Vec<_> = decoded.rows.types[&Vec::<Name>::new()]
             .keys()
             .map(Name::as_str)
@@ -2373,7 +2690,7 @@ mod item_layer {
         )
         .expect("legacy package interface envelope encodes");
         assert!(matches!(
-            baml_artifact::decode::<WireInterface>(ArtifactKind::PackageInterface, &legacy),
+            baml_artifact::decode::<BcuMeta>(ArtifactKind::PackageInterface, &legacy),
             Err(baml_artifact::Error::Incompatible {
                 artifact_format: 1,
                 runtime_format: baml_artifact::FORMAT_VERSION,

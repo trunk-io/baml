@@ -32,7 +32,7 @@
 //! table's existing snapshot/rollback when a consumer arrives.
 
 use baml_compiler2_ast::ExprId;
-use baml_type::interned::{InferInterface, InferTy, Ty, TyVocabulary};
+use baml_type::interned::{InferInterface, InferTy, InterfaceVocabulary, Ty, TyVocabulary};
 
 use super::InferenceContext;
 
@@ -133,20 +133,7 @@ fn instantiate_interface(
     interface: &baml_type::interned::ClosedInterface,
     instantiation: &rustc_hash::FxHashMap<baml_type::ParamTy, Ty>,
 ) -> InferInterface {
-    InferInterface::new(
-        interface.name.clone(),
-        interface
-            .generics
-            .iter()
-            .map(|ty| ty.substitute_bindings(instantiation))
-            .collect::<Vec<_>>()
-            .into_boxed_slice(),
-        interface
-            .associated_types
-            .iter()
-            .map(|(name, ty)| (name.clone(), ty.substitute_bindings(instantiation)))
-            .collect(),
-    )
+    (**interface).substitute_bindings(instantiation)
 }
 
 /// Whether a bound must refuse `head` before consulting any implementation:
@@ -171,7 +158,6 @@ fn is_abstract_head(head: &InferTy) -> bool {
         | InferTy::Bool
         | InferTy::Null
         | InferTy::Uint8Array
-        | InferTy::Media(..)
         | InferTy::Class(..)
         | InferTy::Enum(..)
         | InferTy::List(..)
@@ -640,28 +626,18 @@ impl<'db> InferenceContext<'db> {
             if crate::impls::is_structural_interface(self.db, interface) {
                 return Ok(None);
             }
-            match crate::impls::structural_interface(self.db, &interface.name) {
-                Some(baml_type::StructuralInterface::Hash) => {
-                    if goal.has_infer() || interface_has_infer(interface) {
-                        return Err(Selection::Unresolved);
-                    }
-                    if crate::impls::hash_eligible(self.db, &self.facts, subject, interface) {
-                        return Ok(None);
-                    }
+            if crate::impls::structural_interface(self.db, &interface.name)
+                == Some(baml_type::StructuralInterface::Compare)
+                && matches!(subject.kind(), InferTy::Tuple(_))
+            {
+                if goal.has_infer() || interface_has_infer(interface) {
+                    return Err(Selection::Unresolved);
                 }
-                Some(baml_type::StructuralInterface::Compare)
-                    if matches!(subject.kind(), InferTy::Tuple(_)) =>
+                if crate::impls::derived_tuple_compare(self.db, &self.facts, subject, interface)
+                    == Some(true)
                 {
-                    if goal.has_infer() || interface_has_infer(interface) {
-                        return Err(Selection::Unresolved);
-                    }
-                    if crate::impls::derived_tuple_compare(self.db, &self.facts, subject, interface)
-                        == Some(true)
-                    {
-                        return Ok(None);
-                    }
+                    return Ok(None);
                 }
-                _ => {}
             }
             return Err(Selection::NoCandidate);
         };
@@ -850,7 +826,9 @@ impl<'db> InferenceContext<'db> {
                     },
                     |(_, have_pin)| have_pin.clone(),
                 );
-            if self.table.unify(&have_pin, want_pin).is_err() {
+            let have_pin = self.normalize_confirmation_pin(&have_pin);
+            let want_pin = self.normalize_confirmation_pin(want_pin);
+            if self.table.unify(&have_pin, &want_pin).is_err() {
                 return false;
             }
         }
@@ -985,11 +963,29 @@ impl<'db> InferenceContext<'db> {
             else {
                 return false;
             };
-            if self.table.unify(have_pin, want_pin).is_err() {
+            let have_pin = self.normalize_confirmation_pin(have_pin);
+            let want_pin = self.normalize_confirmation_pin(want_pin);
+            if self.table.unify(&have_pin, &want_pin).is_err() {
                 return false;
             }
         }
         true
+    }
+
+    /// A `requires` head can carry `Self.Item` even when the subject pins it
+    /// to a known tuple. Reduce that projection before structurally unifying
+    /// it with `(A, B)`; otherwise inference rejects a head that the ground
+    /// interface resolver accepts. Open pins retain their inference variables.
+    fn normalize_confirmation_pin(&mut self, pin: &Ty) -> Ty {
+        let pin = self.table.resolve_completely(pin);
+        if pin.has_projection()
+            && let Ok(closed) = baml_type::interned::ClosedTy::try_from(&pin)
+        {
+            self.reduce_projections(&closed, super::PROJECTION_FINALIZE_FUEL)
+                .into_ty()
+        } else {
+            pin
+        }
     }
 
     /// The impl's declared bounds at `instantiation` become NESTED
@@ -1058,22 +1054,7 @@ impl<'db> InferenceContext<'db> {
                 .find(|(declared, _)| declared == name)
                 .map(|(_, ty)| ty.as_ty().substitute_bindings(&instantiation))
                 .or_else(|| {
-                    let implemented = InferInterface::new(
-                        facts.interface.name.clone(),
-                        facts
-                            .interface
-                            .generics
-                            .iter()
-                            .map(|ty| ty.substitute_bindings(&instantiation))
-                            .collect::<Vec<_>>()
-                            .into_boxed_slice(),
-                        facts
-                            .interface
-                            .associated_types
-                            .iter()
-                            .map(|(pin, ty)| (pin.clone(), ty.substitute_bindings(&instantiation)))
-                            .collect(),
-                    );
+                    let implemented = (*facts.interface).substitute_bindings(&instantiation);
                     crate::impls::realized_assoc_default(self.db, &implemented, goal, name)
                 })?;
             // Normalize-then-unify (the `sub` entry's discipline): a
@@ -1181,7 +1162,6 @@ impl<'db> InferenceContext<'db> {
             let roots = if receiver.has_infer() {
                 crate::impls::structural_interface_roots(self.db)
                     .into_iter()
-                    .chain(crate::impls::hash_interface_root(self.db))
                     .chain(
                         matches!(receiver.kind(), InferTy::Tuple(_))
                             .then(|| crate::impls::compare_interface_root(self.db))
@@ -1327,19 +1307,7 @@ impl<'db> InferenceContext<'db> {
     }
 
     fn resolve_interface_ref(&mut self, interface: &InferInterface) -> InferInterface {
-        InferInterface::new(
-            interface.name.clone(),
-            interface
-                .generics
-                .iter()
-                .map(|arg| self.table.resolve_completely(arg))
-                .collect(),
-            interface
-                .associated_types
-                .iter()
-                .map(|(name, ty)| (name.clone(), self.table.resolve_completely(ty)))
-                .collect(),
-        )
+        interface.map_types(|ty| self.table.resolve_completely(ty))
     }
 }
 

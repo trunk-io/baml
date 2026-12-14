@@ -19,11 +19,11 @@ use baml_compiler2_hir::{
 use baml_syntax::{
     index::TreeIndex,
     nodes::{
-        ClassDef, ClientValueDef, EnumDef, EnumVariant, Field, FileTree, FunctionDef, InterfaceDef,
-        LetItem, RemovedItem, TestDef, TypeAliasDef,
+        ClassDef, EnumDef, EnumVariant, Field, FileTree, FunctionDef, InterfaceDef, LetItem,
+        RemovedItem, TestDef, TypeAliasDef,
     },
     token::{TokenAtOffset, TokenKind},
-    tree::{AnyNode as _, AnyNodeId},
+    tree::AnyNodeId,
 };
 use serde::Serialize;
 use text_size::TextRange;
@@ -70,6 +70,9 @@ pub struct SymbolDescription {
     pub dependencies: Vec<DepRef>,
     /// Sites where this symbol is used.
     pub references: Vec<RefSite>,
+    /// What calling it can do outside the engine (`FsRead`, `whatever `cb`
+    /// does`, `none`, ...), for a function or a concrete type's method.
+    pub effects: Option<String>,
 }
 
 /// A described symbol's kind, carrying exactly the payload that kind of
@@ -108,7 +111,7 @@ pub enum SymbolKind {
         /// Impl blocks whose head names this interface.
         implementations: Vec<ImplRow>,
     },
-    /// Any other top-level item (function, enum, type alias, client, …).
+    /// Any other top-level item (function, enum, type alias, global, …).
     Item {
         kind: ItemKind,
         /// See [`SymbolKind::canonical_fqn`].
@@ -140,7 +143,6 @@ pub enum ConcreteTypeKind {
 pub enum ItemKind {
     TypeAlias,
     Function,
-    Client,
     Let,
 }
 
@@ -172,7 +174,6 @@ impl SymbolKind {
             SymbolKind::Item { kind, .. } => match kind {
                 ItemKind::TypeAlias => DefinitionKind::TypeAlias,
                 ItemKind::Function => DefinitionKind::Function,
-                ItemKind::Client => DefinitionKind::Client,
                 ItemKind::Let => DefinitionKind::Let,
             },
             SymbolKind::Member { kind, .. } => match kind {
@@ -245,7 +246,6 @@ fn classify_definition_kind(kind: DefinitionKind) -> KindClass {
         DefinitionKind::Interface => KindClass::Interface,
         DefinitionKind::TypeAlias => KindClass::Item(ItemKind::TypeAlias),
         DefinitionKind::Function => KindClass::Item(ItemKind::Function),
-        DefinitionKind::Client => KindClass::Item(ItemKind::Client),
         DefinitionKind::Let => KindClass::Item(ItemKind::Let),
         DefinitionKind::Field => KindClass::Member(MemberKind::Field),
         DefinitionKind::AssociatedType => KindClass::Member(MemberKind::AssociatedType),
@@ -712,9 +712,7 @@ fn describe_top_level(
             );
             body
         } else {
-            let body_range = builtin_signature_range(db, file, sym, item_range, definition)
-                .unwrap_or(item_range);
-            clean_body_source(db, file, body_range)
+            clean_body_source(db, file, item_range)
         };
 
     Some(SymbolDescription {
@@ -730,6 +728,10 @@ fn describe_top_level(
         resolved_type,
         dependencies,
         references,
+        effects: match definition {
+            Some(Definition::Function(func_loc)) => Some(crate::info::effects_text(db, func_loc)),
+            _ => None,
+        },
     })
 }
 
@@ -811,6 +813,7 @@ fn describe_member(
         resolved_type,
         dependencies: Vec::new(),
         references,
+        effects: None,
     })
 }
 
@@ -892,6 +895,7 @@ fn describe_locals(
                     resolved_type: Some(type_str),
                     dependencies: vec![make_function_dep(db, func_loc, &func_name)],
                     references: param_refs,
+                    effects: None,
                 });
             }
 
@@ -1002,6 +1006,7 @@ fn describe_locals(
                         resolved_type: Some(type_str),
                         dependencies: vec![make_function_dep(db, func_loc, &func_name)],
                         references: binding_refs,
+                        effects: None,
                     });
                 }
             }
@@ -1086,10 +1091,7 @@ fn is_item_node(id: AnyNodeId) -> bool {
         || id.cast::<EnumDef>().is_some()
         || id.cast::<TestDef>().is_some()
         || id.cast::<TypeAliasDef>().is_some()
-        // A global variable (file-scope `const`) and a `client Name = …`
-        // declaration: top-level bindings.
         || id.cast::<LetItem>().is_some()
-        || id.cast::<ClientValueDef>().is_some()
         || id.cast::<RemovedItem>().is_some()
 }
 
@@ -1505,6 +1507,7 @@ fn describe_interface_member(
             resolved_type: Some(signature),
             dependencies: Vec::new(),
             references,
+            effects: None,
         });
     }
 
@@ -1554,6 +1557,7 @@ fn describe_interface_member(
             resolved_type: Some(declaration),
             dependencies: Vec::new(),
             references,
+            effects: None,
         });
     }
 
@@ -1566,7 +1570,7 @@ fn describe_interface_member(
 /// one per impl providing it (`Duration` provides `mul` for both
 /// `Multiply<int>` and `Multiply<bigint>`) — and every match is returned,
 /// each labeled with its impl's head so the reader can tell them apart. The
-/// body is shown for user methods; a builtin/native body (`$rust_function`,
+/// body is shown for user methods; a builtin/native body (`rust function`,
 /// …) is elided to just the signature. Empty if the type has no such
 /// (non-auto-derived) method.
 fn describe_type_method(
@@ -1695,11 +1699,13 @@ fn describe_type_method_at(
         crate::info::method_sig_style(),
     );
 
-    // Drill-in shows the body; a builtin native body is elided to the signature.
-    let full_body = if matches!(
-        baml_compiler2_hir::body::function_body(db, method_loc).as_ref(),
-        baml_compiler2_hir::body::FunctionBody::Builtin(_)
-    ) {
+    // Drill-in shows the body; a builtin native body (or `//baml:trust_me_bro`
+    // inline-MIR body) is elided to the resolved signature.
+    let full_body = if m.trust_me_bro.is_some()
+        || matches!(
+            baml_compiler2_hir::body::function_body(db, method_loc).as_ref(),
+            baml_compiler2_hir::body::FunctionBody::Builtin(_)
+        ) {
         let mut body = docstring_lines(m.docstring.as_deref());
         body.push_str(&signature);
         body
@@ -1732,6 +1738,7 @@ fn describe_type_method_at(
         resolved_type: Some(signature),
         dependencies: Vec::new(),
         references,
+        effects: Some(crate::info::effects_text(db, method_loc)),
     }
 }
 
@@ -2517,53 +2524,6 @@ fn clean_body_source(
     out.push_str(&src[cursor..]);
 
     out.trim_start_matches('\n').trim_end().to_string()
-}
-
-/// If `sym` is a function with a builtin (native) body — `$rust_function`,
-/// `$rust_io_function`, `$compiler_intrinsic` — return the range of its
-/// signature (everything before the body block), so the body and its
-/// implementation marker are never shown. The body block start comes from the
-/// CST node boundary, so this is robust to any body formatting.
-///
-/// Returns `None` for user functions (whose body is meaningful and shown) and
-/// non-function symbols.
-fn builtin_signature_range(
-    db: &dyn baml_compiler2_hir::Db,
-    file: SourceFile,
-    sym: &SymbolInfo,
-    item_range: TextRange,
-    def: Option<Definition<'_>>,
-) -> Option<TextRange> {
-    if sym.kind != DefinitionKind::Function {
-        return None;
-    }
-
-    // Confirm the body is builtin (not a user expression) via the HIR.
-    let Definition::Function(func_loc) = def? else {
-        return None;
-    };
-    if !matches!(
-        baml_compiler2_hir::body::function_body(db, func_loc).as_ref(),
-        baml_compiler2_hir::body::FunctionBody::Builtin(_)
-    ) {
-        return None;
-    }
-
-    // Find the body node and cut the range just before it.
-    let (tree, index, owner) = node_at_name(db, file, sym.name_span)?;
-    let func = index
-        .ancestors(owner)
-        .find_map(AnyNodeId::cast::<FunctionDef>)?;
-    let body = tree
-        .get(func)
-        .body
-        .ok()?
-        .any_node_id()
-        .unwrap_or_else(|| unreachable!("every alternative of `AnyFunctionBody` is a node"));
-    Some(TextRange::new(
-        item_range.start(),
-        node_range(&tree, body).start(),
-    ))
 }
 
 /// Find the 1-based line number and full line text at a byte offset.

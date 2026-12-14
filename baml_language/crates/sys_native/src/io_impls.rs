@@ -31,7 +31,10 @@ fn shared_stdin() -> &'static tokio::sync::Mutex<tokio::io::BufReader<tokio::io:
         .get_or_init(|| tokio::sync::Mutex::new(tokio::io::BufReader::new(tokio::io::stdin())))
 }
 
-use crate::{NativeSysOps, WorkingDir};
+use crate::{
+    NativeSysOps, WorkingDir,
+    process_signals::{self, ForwardSignals},
+};
 
 // Runtime compilation is intercepted by BexEngine and delegated to the
 // compiler trait injected by bex_project. This provider implementation is the
@@ -43,23 +46,6 @@ impl io::IoClassReflectPackage for NativeSysOps {
         _call_id: CallId,
         _files: indexmap::IndexMap<String, String>,
         _packages: indexmap::IndexMap<String, io::owned::reflect::Package>,
-        _ctx: &SysOpContext,
-    ) -> SysOpOutput<io::owned::reflect::CompileArtifact> {
-        SysOpOutput::err(VmPanic::HostUnavailable {
-            resource: "runtime-compiler".to_string(),
-            message: "runtime compiler is not installed".to_string(),
-        })
-    }
-}
-
-impl io::IoClassReflectSession for NativeSysOps {
-    fn _compile(
-        &self,
-        _heap: &Arc<BexHeap>,
-        _call_id: CallId,
-        _session: io::owned::reflect::Session,
-        _source: String,
-        _type_arg_0: ::sys_types::SapTy,
         _ctx: &SysOpContext,
     ) -> SysOpOutput<io::owned::reflect::CompileArtifact> {
         SysOpOutput::err(VmPanic::HostUnavailable {
@@ -215,7 +201,7 @@ impl io::IoNamespaceTime for NativeSysOps {
 // ============================================================================
 
 impl io::IoClassRandomSystemRandom for NativeSysOps {
-    fn random(
+    fn _random(
         &self,
         _heap: &Arc<BexHeap>,
         _call_id: CallId,
@@ -245,7 +231,7 @@ impl io::IoClassRandomSystemRandom for NativeSysOps {
         }
     }
 
-    fn random_int(
+    fn _random_int(
         &self,
         _heap: &Arc<BexHeap>,
         _call_id: CallId,
@@ -253,9 +239,7 @@ impl io::IoClassRandomSystemRandom for NativeSysOps {
     ) -> SysOpOutput<i64> {
         let mut buf = [0u8; 8];
         match getrandom::getrandom(&mut buf) {
-            // Arithmetic shift right by one maps the uniform 64-bit draw onto
-            // the BAML i63 range `[INT_MIN, INT_MAX]`.
-            Ok(()) => SysOpOutput::ok(i64::from_le_bytes(buf) >> 1),
+            Ok(()) => SysOpOutput::ok(i64::from_le_bytes(buf)),
             Err(e) => SysOpOutput::err(VmPanic::HostUnavailable {
                 resource: "randomness".to_string(),
                 message: format!("SystemRandom.random_int: system entropy unavailable: {e}"),
@@ -350,32 +334,6 @@ impl io::IoNamespaceIo for NativeSysOps {
         })
     }
 
-    fn println(
-        &self,
-        _heap: &Arc<BexHeap>,
-        _call_id: CallId,
-        s: String,
-        _ctx: &SysOpContext,
-    ) -> SysOpOutput<()> {
-        SysOpOutput::async_op(async move {
-            use tokio::io::AsyncWriteExt;
-            let mut stdout = tokio::io::stdout();
-            // Single write_all so concurrent calls from spawned threads don't
-            // interleave on a line boundary.
-            let mut buf = s.into_bytes();
-            buf.push(b'\n');
-            stdout
-                .write_all(&buf)
-                .await
-                .map_err(|e| output_stream_unavailable("stdout", "failed to write stdout", &e))?;
-            stdout
-                .flush()
-                .await
-                .map_err(|e| output_stream_unavailable("stdout", "failed to flush stdout", &e))?;
-            Ok(())
-        })
-    }
-
     fn eprint(
         &self,
         _heap: &Arc<BexHeap>,
@@ -388,30 +346,6 @@ impl io::IoNamespaceIo for NativeSysOps {
             let mut stderr = tokio::io::stderr();
             stderr
                 .write_all(s.as_bytes())
-                .await
-                .map_err(|e| output_stream_unavailable("stderr", "failed to write stderr", &e))?;
-            stderr
-                .flush()
-                .await
-                .map_err(|e| output_stream_unavailable("stderr", "failed to flush stderr", &e))?;
-            Ok(())
-        })
-    }
-
-    fn eprintln(
-        &self,
-        _heap: &Arc<BexHeap>,
-        _call_id: CallId,
-        s: String,
-        _ctx: &SysOpContext,
-    ) -> SysOpOutput<()> {
-        SysOpOutput::async_op(async move {
-            use tokio::io::AsyncWriteExt;
-            let mut stderr = tokio::io::stderr();
-            let mut buf = s.into_bytes();
-            buf.push(b'\n');
-            stderr
-                .write_all(&buf)
                 .await
                 .map_err(|e| output_stream_unavailable("stderr", "failed to write stderr", &e))?;
             stderr
@@ -438,7 +372,7 @@ fn closed_err() -> VmBamlError {
 }
 
 impl FileResource for FsFileHandle {
-    fn read(self: Arc<Self>, limit: i64) -> OpOutput<Option<Vec<u8>>> {
+    fn _read(self: Arc<Self>, limit: i64) -> OpOutput<Option<Vec<u8>>> {
         let limit = match limit {
             ..=0 => return OpOutput::ok(Some(Vec::new())),
             1.. => usize::try_from(limit)
@@ -472,7 +406,7 @@ impl FileResource for FsFileHandle {
         })
     }
 
-    fn bytes(self: Arc<Self>) -> OpOutput<Vec<u8>> {
+    fn _bytes(self: Arc<Self>) -> OpOutput<Vec<u8>> {
         OpOutput::async_op(async move {
             use tokio::io::AsyncReadExt;
 
@@ -522,7 +456,7 @@ impl FileResource for FsFileHandle {
         })
     }
 
-    fn write_some(self: Arc<Self>, data: Vec<u8>) -> OpOutput<i64> {
+    fn _write_some(self: Arc<Self>, data: Vec<u8>) -> OpOutput<i64> {
         OpOutput::async_op(async move {
             use tokio::io::AsyncWriteExt;
 
@@ -546,7 +480,7 @@ impl FileResource for FsFileHandle {
         })
     }
 
-    fn flush(self: Arc<Self>) -> OpOutput<()> {
+    fn _flush(self: Arc<Self>) -> OpOutput<()> {
         OpOutput::async_op(async move {
             use tokio::io::AsyncWriteExt;
 
@@ -600,6 +534,15 @@ impl io::IoNamespaceFs for NativeSysOps {
         _ctx: &SysOpContext,
     ) -> SysOpOutput<()> {
         crate::installation::fs_write_atomic(self, &path, content)
+    }
+    fn make_temp_dir(
+        &self,
+        _heap: &Arc<BexHeap>,
+        _call_id: CallId,
+        prefix: String,
+        _ctx: &SysOpContext,
+    ) -> SysOpOutput<String> {
+        crate::installation::fs_make_temp_dir(self, prefix)
     }
     fn lock(
         &self,
@@ -833,22 +776,6 @@ impl io::IoNamespaceFs for NativeSysOps {
                 .map_err(|e| VmBamlError::Io {
                     message: format!("Failed to read file '{}': {e}", path.display()),
                 })
-                .map_err(VmRustFnError::from)
-        })
-    }
-
-    fn write(
-        &self,
-        _heap: &Arc<BexHeap>,
-        _call_id: CallId,
-        path: String,
-        content: String,
-        _ctx: &SysOpContext,
-    ) -> SysOpOutput<i64> {
-        let path = self.working_dir.resolve(&path);
-        SysOpOutput::async_op(async move {
-            write_path(&path, content.as_bytes())
-                .await
                 .map_err(VmRustFnError::from)
         })
     }
@@ -1467,7 +1394,7 @@ async fn receive_process_exit(
 }
 
 impl ReadPipeResource for ReadPipeHandle {
-    fn read(self: Arc<Self>, limit: i64) -> OpOutput<Option<Vec<u8>>> {
+    fn _read(self: Arc<Self>, limit: i64) -> OpOutput<Option<Vec<u8>>> {
         use tokio::io::AsyncReadExt as _;
 
         let limit = match limit {
@@ -1520,7 +1447,7 @@ impl ReadPipeResource for ReadPipeHandle {
 }
 
 impl WritePipeResource for WritePipeHandle {
-    fn write_some(self: Arc<Self>, data: Vec<u8>) -> OpOutput<i64> {
+    fn _write_some(self: Arc<Self>, data: Vec<u8>) -> OpOutput<i64> {
         use tokio::io::AsyncWriteExt as _;
 
         OpOutput::async_op(async move {
@@ -1549,7 +1476,7 @@ impl WritePipeResource for WritePipeHandle {
         })
     }
 
-    fn flush(self: Arc<Self>) -> OpOutput<()> {
+    fn _flush(self: Arc<Self>) -> OpOutput<()> {
         use tokio::io::AsyncWriteExt as _;
 
         OpOutput::async_op(async move {
@@ -1667,6 +1594,7 @@ async fn run_process(
 ) -> Result<owned::sys::ProcessOutput, VmRustFnError> {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     let timeout = process_timeout(options.timeout.as_ref())?;
+    let mut forwarding = ForwardSignals::new(options.forward_signals, options.detached)?;
     configure_process(cmd, &options, working_dir)?;
     let input = process_input(&options)?;
     let mut child = cmd.spawn().map_err(|error| VmBamlError::Io {
@@ -1681,17 +1609,18 @@ async fn run_process(
         let status = loop {
             tokio::select! {
                 status = child.wait() => break status,
-                request = kill_rx.recv() => {
-                    match request {
-                        Some(ack) => {
-                            let result = child.start_kill().map_err(|error| VmBamlError::Io { message: format!("Failed to terminate process: {error}") });
-                            let _ = ack.send(result);
-                        }
-                        None => break child.wait().await,
-                    }
+                signal = ForwardSignals::recv(&mut forwarding) => {
+                    process_signals::forward(&child, signal);
+                },
+                // Closing the control channel disables this branch; keep
+                // waiting for the child and forwarding host signals.
+                Some(ack) = kill_rx.recv() => {
+                    let result = child.start_kill().map_err(|error| VmBamlError::Io { message: format!("Failed to terminate process: {error}") });
+                    let _ = ack.send(result);
                 }
             }
         };
+        drop(forwarding);
         let _ = status_tx.send(status);
     });
     let (result_tx, result_rx) = tokio::sync::oneshot::channel();
@@ -1885,6 +1814,7 @@ impl io::IoNamespaceSys for NativeSysOps {
                 })?;
             let mut cmd = tokio::process::Command::new(executable);
             cmd.args(&args);
+            let mut forwarding = ForwardSignals::new(options.forward_signals, options.detached)?;
             configure_process(&mut cmd, &options, &working_dir)?;
             let input = process_input(&options)?;
             let mut child = cmd.spawn().map_err(|error| VmBamlError::Io {
@@ -1938,17 +1868,13 @@ impl io::IoNamespaceSys for NativeSysOps {
                     let status = loop {
                         tokio::select! {
                             status = child.wait() => break status,
-                            request = kill_rx.recv() => {
-                                match request {
-                                    Some(ack) => {
-                                        let result = child.start_kill().map_err(|error| VmBamlError::Io { message: format!("Failed to terminate process: {error}") });
-                                        let _ = ack.send(result);
-                                    }
-                                    None => {
-                                        // Handle release only: keep reaping independently.
-                                        break child.wait().await;
-                                    }
-                                }
+                            signal = ForwardSignals::recv(&mut forwarding) => {
+                                process_signals::forward(&child, signal);
+                            },
+                            // Handle release doesn't stop signal forwarding.
+                            Some(ack) = kill_rx.recv() => {
+                                let result = child.start_kill().map_err(|error| VmBamlError::Io { message: format!("Failed to terminate process: {error}") });
+                                let _ = ack.send(result);
                             },
                         }
                     };
@@ -1958,6 +1884,7 @@ impl io::IoNamespaceSys for NativeSysOps {
                             message: format!("Failed to wait on process: {error}"),
                         })
                 };
+                drop(forwarding);
                 let _ = exit_tx.send(Some(result));
             });
 
@@ -2010,7 +1937,7 @@ impl io::IoNamespaceSys for NativeSysOps {
 
     fn pid(&self, _heap: &Arc<BexHeap>, _call_id: CallId, _ctx: &SysOpContext) -> SysOpOutput<i64> {
         // `std::process::id` is a `u32` on every platform this crate builds
-        // for, so the widening into BAML's i63 `int` is always exact.
+        // for, so the widening into BAML's `int` is always exact.
         SysOpOutput::ok(i64::from(std::process::id()))
     }
 }
@@ -2107,7 +2034,7 @@ impl io::IoClassNetTcpStream for NativeSysOps {
 }
 
 impl TcpStreamResource for NetTcpStreamHandle {
-    fn read(self: Arc<Self>, limit: i64) -> OpOutput<Option<Vec<u8>>> {
+    fn _read(self: Arc<Self>, limit: i64) -> OpOutput<Option<Vec<u8>>> {
         use tokio::io::AsyncReadExt;
 
         let limit = match limit {
@@ -2144,7 +2071,7 @@ impl TcpStreamResource for NetTcpStreamHandle {
         })
     }
 
-    fn write_some(self: Arc<Self>, data: Vec<u8>) -> OpOutput<i64> {
+    fn _write_some(self: Arc<Self>, data: Vec<u8>) -> OpOutput<i64> {
         use tokio::io::AsyncWriteExt;
 
         OpOutput::async_op(async move {
@@ -2246,6 +2173,19 @@ impl TcpListenerResource for NetTcpListenerHandle {
         })
     }
 
+    fn local_addr(self: Arc<Self>) -> OpOutput<String> {
+        OpOutput::async_op(async move {
+            let guard = self.0.lock().await;
+            let inner = guard.as_ref().ok_or_else(|| VmBamlError::Io {
+                message: "TcpListener is closed".to_string(),
+            })?;
+            let addr = inner.local_addr().map_err(|e| VmBamlError::Io {
+                message: format!("Failed to read the listener's address: {e}"),
+            })?;
+            Ok(addr.to_string())
+        })
+    }
+
     fn close(self: Arc<Self>) -> OpOutput<()> {
         OpOutput::async_op(async move {
             // Drop the listener out of the shared handle; subsequent accepts on
@@ -2296,6 +2236,19 @@ impl NetUdpSocketHandle {
 }
 
 impl UdpSocketResource for NetUdpSocketHandle {
+    fn local_addr(self: Arc<Self>) -> OpOutput<String> {
+        OpOutput::async_op(async move {
+            let addr = self
+                .open()
+                .await?
+                .local_addr()
+                .map_err(|e| VmBamlError::Io {
+                    message: format!("Failed to read the socket's address: {e}"),
+                })?;
+            Ok(addr.to_string())
+        })
+    }
+
     fn _send_to(
         self: Arc<Self>,
         data: Vec<u8>,
@@ -3392,7 +3345,7 @@ impl io::IoNamespaceAiInternal for NativeSysOps {
 
 // BEP-034 Future methods live on the heap `Object::Future` itself (atomic
 // state + SetOnce + cancel token) and are dispatched via the native-call
-// path (`$rust_function` in `ns_future/future.baml`), not through sys-ops.
+// path (`rust function` in `ns_future/future.baml`), not through sys-ops.
 // See `bex_vm::package_baml` for the trait impl.
 
 #[cfg(all(test, feature = "bundle-http"))]

@@ -89,37 +89,55 @@ function atomic<R, E>(key: reflect.AnyClass | reflect.AnyClass[], fn: () -> R th
 
 /// (internal) `key` itself, or a copy of a list key: what the block holds,
 /// whatever `fn` does to the list.
-//baml:mut_vm
-//baml:fallible
+//baml:trust_me_bro
 function _held<K>(key: K) -> K throws never {
-    $rust_function
+    `
+        bb0: {
+            _0 = heap.sync_held(copy _1);
+            return;
+        }
+    `
 }
 
 /// (internal) Takes `key`'s objects, or re-enters those this task holds;
 /// returns null. When another task holds any of the rest, queues this one and
 /// returns its place in line.
-//baml:mut_vm
-//baml:fallible
+//baml:trust_me_bro
 function _enter(key: reflect.AnyClass | reflect.AnyClass[]) -> Ticket? throws never {
-    $rust_function
+    `
+        bb0: {
+            _0 = heap.sync_enter(copy _1);
+            return;
+        }
+    `
 }
 
 /// (internal) Waits until the keys queued for by `_enter` are this task's.
-//baml:runtime_only
+//baml:effects Suspend
+//baml:trust_me_bro(suspend)
 function _wait(ticket: Ticket) -> null throws never {
-    $rust_io_function
+    `
+        bb0: {
+            _0 = do_not_use_heap_call sync_wait(copy _1) -> [bb1];
+        }
+        bb1: {
+            return;
+        }
+    `
 }
 
 /// (internal) A task's place in line for the keys `_enter` queued it for.
-class Ticket {
-    @@rust_type("Ticket")
-}
+rust "baml_runtime" class Ticket {}
 
 /// (internal) Undoes one `_enter` of `key` by this task.
-//baml:mut_vm
-//baml:fallible
+//baml:trust_me_bro
 function _exit(key: reflect.AnyClass | reflect.AnyClass[]) -> void throws never {
-    $rust_function
+    `
+        bb0: {
+            _0 = heap.sync_exit(copy _1);
+            return;
+        }
+    `
 }
 
 /// A pool of `capacity` slots: at most that many holders run at once.
@@ -146,33 +164,55 @@ function _exit(key: reflect.AnyClass | reflect.AnyClass[]) -> void throws never 
 ///     }))
 /// }
 /// ```
-class Semaphore {
+rust "baml_runtime" class Semaphore {
     /// Creates a semaphore with `capacity` free slots.
     ///
     /// # Throws
     ///
     /// `InvalidArgument` if `capacity` is not positive.
-    //baml:mut_vm
+    //baml:trust_me_bro
     function new(capacity: int) -> Semaphore throws root.errors.InvalidArgument {
-        $rust_function
+        `
+            bb0: {
+                _0 = do_not_use_heap_call semaphore_new(copy _1) -> [bb1];
+            }
+            bb1: {
+                return;
+            }
+        `
     }
 
     /// How many slots this semaphore has.
-    //baml:vm
+    //baml:trust_me_bro
     function capacity(self) -> int throws never {
-        $rust_function
+        `
+            bb0: {
+                _0 = heap.semaphore_capacity(copy _1);
+                return;
+            }
+        `
     }
 
     /// How many slots are held right now.
-    //baml:vm
+    //baml:trust_me_bro
     function active_count(self) -> int throws never {
-        $rust_function
+        `
+            bb0: {
+                _0 = heap.semaphore_active_count(copy _1);
+                return;
+            }
+        `
     }
 
     /// How many holders are waiting for a slot right now.
-    //baml:vm
+    //baml:trust_me_bro
     function queued_count(self) -> int throws never {
-        $rust_function
+        `
+            bb0: {
+                _0 = heap.semaphore_queued_count(copy _1);
+                return;
+            }
+        `
     }
 
     /// Waits for a free slot, and returns the permit that releases it.
@@ -222,12 +262,15 @@ class Semaphore {
 
     /// (internal) Takes a free slot, or queues for one, and returns the
     /// permit for it.
-    //baml:mut_vm
+    //baml:trust_me_bro
     function _admit(self) -> Permit throws never {
-        $rust_function
+        `
+            bb0: {
+                _0 = heap.semaphore_admit(copy _1);
+                return;
+            }
+        `
     }
-
-    @@rust_type("Semaphore")
 }
 
 /// One slot of a [`Semaphore`], from `Semaphore.acquire`.
@@ -235,15 +278,18 @@ class Semaphore {
 /// Any task may release it. A permit nobody can release any more (dropped
 /// without `release`) gives its slot back when it is garbage collected, which
 /// can be much later.
-class Permit {
+rust "baml_runtime" class Permit {
     /// Releases this slot, or withdraws it from the queue if it has not been
     /// granted yet. Releasing it again does nothing.
-    //baml:vm
+    //baml:trust_me_bro
     function release(self) -> void throws never {
-        $rust_function
+        `
+            bb0: {
+                _0 = heap.permit_release(copy _1);
+                return;
+            }
+        `
     }
-
-    @@rust_type("Permit")
 }
 
 implement<T, E> root.spawn.Modifier<T, E> for Semaphore {
@@ -256,13 +302,26 @@ implement<T, E> root.spawn.Modifier<T, E> for Semaphore {
 }
 
 /// (internal) Whether the permit from `Semaphore._admit` has its slot.
-//baml:vm
+//baml:trust_me_bro
 function _admitted(permit: Permit) -> bool throws never {
-    $rust_function
+    `
+        bb0: {
+            _0 = heap.sync_admitted(copy _1);
+            return;
+        }
+    `
 }
 
 /// (internal) Waits until the permit from `Semaphore._admit` has its slot.
-//baml:runtime_only
+//baml:effects Suspend
+//baml:trust_me_bro(suspend)
 function _wait_permit(permit: Permit) -> null throws never {
-    $rust_io_function
+    `
+        bb0: {
+            _0 = do_not_use_heap_call sync_wait_permit(copy _1) -> [bb1];
+        }
+        bb1: {
+            return;
+        }
+    `
 }

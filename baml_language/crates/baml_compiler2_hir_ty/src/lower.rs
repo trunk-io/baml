@@ -438,7 +438,6 @@ impl<'db> LowerCtx<'db> {
             TypeRefKind::Null => LoweringTy::null(),
             TypeRefKind::Never => LoweringTy::never(),
             TypeRefKind::Uint8Array => LoweringTy::Uint8Array,
-            TypeRefKind::Media { kind } => LoweringTy::Media(*kind),
             TypeRefKind::Unknown => LoweringTy::Unknown,
             TypeRefKind::Type => LoweringTy::Type,
             TypeRefKind::Optional { inner } => {
@@ -446,7 +445,7 @@ impl<'db> LowerCtx<'db> {
             }
             TypeRefKind::List { inner } => LoweringTy::list(self.lower_type_ref(store, *inner)),
             TypeRefKind::Map { key, value } => LoweringTy::Map {
-                key: Box::new(self.checked_map_key(self.lower_type_ref(store, *key))),
+                key: Box::new(self.lower_type_ref(store, *key)),
                 value: Box::new(self.lower_type_ref(store, *value)),
             },
             TypeRefKind::Union { variants } => LoweringTy::union(
@@ -750,26 +749,6 @@ impl<'db> LowerCtx<'db> {
                 .map(materialize),
             _ => None,
         }
-    }
-
-    /// Inference holes are checked after solving; written keys must prove
-    /// `Hash` through their structural implementation or the enclosing bounds.
-    fn checked_map_key(&self, key: LoweringTy) -> LoweringTy {
-        if self.diags.is_none() || key.contains_hole() || key.contains_error() {
-            return key;
-        }
-        let facts = crate::facts::Facts::with_bounds(self.db, self.plain_bounds_env());
-        if !crate::interfaces::map_key_is_hashable(self.db, &facts, &reject_holes(&key)) {
-            if let (Some(diags), Some(type_ref)) = (&self.diags, self.current_ref.get()) {
-                diags.borrow_mut().push(LoweringDiag {
-                    type_ref,
-                    kind: LoweringDiagKind::InvalidMapKey {
-                        key: reject_holes(&key),
-                    },
-                });
-            }
-        }
-        key
     }
 
     // -- Path resolution -------------------------------------------------------
@@ -1132,18 +1111,7 @@ impl<'db> LowerCtx<'db> {
                 self.record_arity(short, args.len(), data.generic_params.len());
                 enforce_arity(&mut args, data.generic_params.len());
                 let qtn = self.qualify(def, short);
-                let ty =
-                    class_lowering_ty(baml_compiler2_hir::package::lang_roots(self.db), qtn, args);
-                // The `baml.Map<K, V>` spelling bridges to the structural
-                // map (B-1080), so it gets the same key validation as the
-                // `map<k, v>` syntax.
-                if let LoweringTy::Map { key, value } = ty {
-                    return LoweringTy::Map {
-                        key: Box::new(self.checked_map_key(*key)),
-                        value,
-                    };
-                }
-                ty
+                class_lowering_ty(baml_compiler2_hir::package::lang_roots(self.db), qtn, args)
             }
             Definition::Interface(interface_loc) => {
                 let data = baml_compiler2_hir::item_data::interface_data(self.db, interface_loc);
@@ -1288,18 +1256,7 @@ impl<'db> LowerCtx<'db> {
                 // `baml.future.Future`) are a property of the SPELLING, so a
                 // mounted `baml` must lower it identically to a source-visible
                 // one.
-                let ty =
-                    class_lowering_ty(baml_compiler2_hir::package::lang_roots(self.db), qtn, args);
-                // The `baml.Map<K, V>` spelling bridges to the structural
-                // map, so it gets the same key validation as the
-                // `map<k, v>` syntax.
-                if let LoweringTy::Map { key, value } = ty {
-                    return LoweringTy::Map {
-                        key: Box::new(self.checked_map_key(*key)),
-                        value,
-                    };
-                }
-                ty
+                class_lowering_ty(baml_compiler2_hir::package::lang_roots(self.db), qtn, args)
             }
             ExportedType::Enum { qtn, .. } => {
                 self.record_arity(short, args.len(), 0);
@@ -1770,8 +1727,15 @@ pub fn class_lowering_ty(lang: LangRoots, qtn: DeclName, mut args: Vec<LoweringT
             LoweringTy::from(&baml_type::Ty::from_primitive(primitive))
         }
         Some(AliasTarget::Type) => LoweringTy::Type,
-        // Json expands through the alias resolver; intrinsics have no class.
-        Some(AliasTarget::Json | AliasTarget::Void | AliasTarget::Never | AliasTarget::Unknown)
+        // Json expands through the alias resolver; intrinsics have no class;
+        // a media class is a class.
+        Some(
+            AliasTarget::Media(_)
+            | AliasTarget::Json
+            | AliasTarget::Void
+            | AliasTarget::Never
+            | AliasTarget::Unknown,
+        )
         | None => LoweringTy::Class(qtn, args.into()),
     }
 }
@@ -2580,12 +2544,22 @@ pub fn signature_lowering_diagnostics<'db>(
             out.push((elaborated_map.type_refs.span(type_ref), error));
         }
     };
-    for param in &data.params {
+    let mut receiver_errors = Vec::new();
+    for (index, param) in data.params.iter().enumerate() {
         // The unannotated-`self` slot lowers as `Missing` by elaboration;
         // it is not a written reference.
         if param.name.as_str() == "self"
             && matches!(data.type_refs[param.type_ref].kind, TypeRefKind::Missing)
         {
+            // Only a method has a receiver type for the slot to take.
+            if baml_compiler2_hir::item_data::method_owner(db, function).is_none() {
+                // Elaboration keeps the written parameters one for one.
+                let written = baml_compiler2_hir::item_data::function_source_map(db, function);
+                receiver_errors.push((
+                    written.param_spans[index],
+                    TirTypeError::SelfParamOutsideMethod,
+                ));
+            }
             continue;
         }
         lower_and_judge(param.type_ref);
@@ -2593,8 +2567,41 @@ pub fn signature_lowering_diagnostics<'db>(
     if let Some(ret) = data.return_type {
         lower_and_judge(ret);
     }
+    out.extend(receiver_errors);
     if let Some(throws) = data.throws {
-        lower_and_judge(throws);
+        let (lowered, diagnostics) = ctx.lower_type_ref_with_diagnostics(&data.type_refs, throws);
+        extend_lowering_diagnostics(&mut out, &elaborated_map.type_refs, diagnostics);
+        for error in crate::interfaces::type_generic_bound_errors(db, &scope_env, &lowered) {
+            out.push((elaborated_map.type_refs.span(throws), error));
+        }
+        // Panics are orthogonal to `throws` contracts. Body-bearing functions
+        // already trigger E0097 when `throws` lists a panic type; bodyless
+        // declarations (interface required methods, `rust function` and `builtin function`)
+        // reject panic types in `throws` explicitly here.
+        if matches!(
+            baml_compiler2_hir::body::function_body(db, function).as_ref(),
+            baml_compiler2_hir::body::FunctionBody::Missing
+                | baml_compiler2_hir::body::FunctionBody::Builtin(_)
+        ) || baml_compiler2_hir::item_data::function_data(db, function)
+            .trust_me_bro
+            .is_some()
+        {
+            let plain_throws = reject_holes(&lowered);
+            let panic_members = crate::layout::collect_panic_members(db, &scope_env, &plain_throws);
+            if !panic_members.is_empty() {
+                let vp = crate::render::Viewpoint::for_file(db, function.file(db));
+                let mut extra_types: Vec<String> = panic_members
+                    .iter()
+                    .map(|ty| crate::render::Spell::spell(ty, &vp))
+                    .collect();
+                extra_types.sort();
+                extra_types.dedup();
+                out.push((
+                    elaborated_map.type_refs.span(throws),
+                    TirTypeError::ExtraneousThrowsDeclaration { extra_types },
+                ));
+            }
+        }
     }
     // A bound must name an interface DIRECTLY (E0145): an alias denotes
     // a type, never the interface itself. `function_generic_bounds`
@@ -3625,15 +3632,64 @@ mod compiler_alias_tests {
     fn compiler_aliases_stay_nominal_without_the_language_root() {
         // A carrier spelled in a package that is not the installed `baml`
         // root is an ordinary class: identity is the root, not the name.
-        let name =
-            compiler_aliases::by_target(AliasTarget::Primitive(baml_type::PrimitiveType::Image))
-                .definition
-                .unwrap()
-                .decl_name(test_heads::lang())
-                .unwrap();
+        let name = compiler_aliases::by_target(AliasTarget::Media(baml_type::MediaKind::Image))
+            .definition
+            .unwrap()
+            .decl_name(test_heads::lang())
+            .unwrap();
         assert!(matches!(
             class_ty(LangRoots::default(), name.clone(), vec![]).kind(),
             InferTy::Class(actual, _) if actual == &name
         ));
+    }
+
+    /// Inference mints a class type only through [`class_ty`], so a builtin's
+    /// carrier class (`baml.Float`) always becomes the builtin (`float`). A
+    /// textual check, so it sees the two spellings a construction takes, an
+    /// interned class head and a match arm producing one; a match arm that
+    /// rebuilds a class it was given keeps that class's head and is listed.
+    #[test]
+    fn class_types_are_minted_only_through_class_ty() {
+        // (file, constructions), sorted: the ingestion of a lowered class
+        // whose head `class_lowering_ty` has decided, and `class_ty` itself.
+        const ALLOWED: &[(&str, usize)] = &[("infer.rs", 1), ("lower.rs", 1)];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        let mut pending = vec![src.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|ext| ext != "rs") || path.ends_with("test_heads.rs")
+                {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                // Test modules sit at the end of a file and build fixtures.
+                let code = text.split("#[cfg(test)]").next().unwrap_or_default();
+                let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+                let count = ["intern(InferTy::Class(", "=>InferTy::Class("]
+                    .iter()
+                    .map(|spelling| code.matches(spelling).count())
+                    .sum::<usize>();
+                if count > 0 {
+                    let file = path.strip_prefix(&src).unwrap().display().to_string();
+                    found.push((file, count));
+                }
+            }
+        }
+        found.sort();
+        let allowed: Vec<(String, usize)> = ALLOWED
+            .iter()
+            .map(|(file, count)| ((*file).to_string(), *count))
+            .collect();
+        assert_eq!(
+            found, allowed,
+            "a class type is minted outside `class_ty`; build it with `class_ty` so the \
+             compiler alias table decides whether it is a builtin"
+        );
     }
 }

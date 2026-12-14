@@ -34,39 +34,62 @@ class Future<T, E> {
     ///
     /// Returns `true` if this call fired the token, `false` if the future was
     /// already settled or cancellation was already requested.
+    //baml:trust_me_bro
     function cancel(self) -> bool throws never {
-        $rust_function
+        `
+            bb0: {
+                _0 = heap.future_cancel(copy _1);
+                return;
+            }
+        `
     }
 
     /// `true` if the future has reached a terminal state (Ready, Error,
     /// or Cancelled). Once `true`, this method's result never changes.
     function is_settled(self) -> bool throws never {
-        $rust_function
+        match (self.state()) {
+            State.Pending => false,
+            _ => true,
+        }
     }
 
     /// `true` if the future was cancelled before producing a value.
     /// Implies `is_settled() == true`.
     function is_cancelled(self) -> bool throws never {
-        $rust_function
+        match (self.state()) {
+            State.Cancelled => true,
+            _ => false,
+        }
     }
 
     /// `true` if the future settled with a successful value. Implies
     /// `is_settled() == true`.
     function is_result(self) -> bool throws never {
-        $rust_function
+        match (self.state()) {
+            State.Ready => true,
+            _ => false,
+        }
     }
 
     /// `true` if the future settled with an error. Implies
     /// `is_settled() == true`.
     function is_error(self) -> bool throws never {
-        $rust_function
+        match (self.state()) {
+            State.Error => true,
+            _ => false,
+        }
     }
 
     /// Return the current state of the future as a [`State`]
     /// variant.
-    //baml:mut_vm
+    //baml:trust_me_bro
     function state(self) -> State throws never {
-        $rust_function
+        `
+            bb0: {
+                _0 = heap.future_state(copy _1);
+                return;
+            }
+        `
     }
 
     /// Where the task settling this future is right now: its stack, outermost
@@ -91,8 +114,14 @@ class Future<T, E> {
     }
 
     /// (internal) The id the engine knows this future's task by.
+    //baml:trust_me_bro
     function _id(self) -> int throws never {
-        $rust_function
+        `
+            bb0: {
+                _0 = heap.future_id(copy _1);
+                return;
+            }
+        `
     }
 }
 
@@ -100,14 +129,32 @@ class Future<T, E> {
 /// task, every task it waits on, directly or through others, and any deadlock
 /// among them, as the stuck-task report prints them. Empty when no task
 /// settles it. The engine answers it, pausing every task to read it.
+//baml:effects Env
+//baml:trust_me_bro(suspend)
 function _task_report(future_id: int) -> string throws never {
-    $rust_io_function
+    `
+        bb0: {
+            _0 = do_not_use_heap_call task_report(copy _1) -> [bb1];
+        }
+        bb1: {
+            return;
+        }
+    `
 }
 
 /// (internal) The stack of the task settling future `future_id`, or `null`
 /// when no task does. The engine answers it, pausing every task to read it.
+//baml:effects Env
+//baml:trust_me_bro(suspend)
 function _task_stack(future_id: int) -> root.errors.StackTrace? throws never {
-    $rust_io_function
+    `
+        bb0: {
+            _0 = do_not_use_heap_call task_stack(copy _1) -> [bb1];
+        }
+        bb1: {
+            return;
+        }
+    `
 }
 
 // BEP-034 combinators over a homogeneous array of futures (all sharing value
@@ -223,12 +270,20 @@ class AllFailed<E> {
 
 /// (internal) BEP-034 internal primitive: suspend until the FIRST of `futures` settles —
 /// whether it succeeds, fails, or is cancelled — and return its index in input
-/// order. Compiles to a dedicated `AwaitAny` suspend point (it is `await` over
-/// many futures), and is the building block for `race` and `any`. The inputs
-/// are already running, so this only decides *which* settled first; it never
-/// re-throws (callers `await futures[i]` to observe the value or error).
+/// order. The inputs are already running, so this only decides *which* settled
+/// first; it never re-throws (callers `await futures[i]` to observe the value
+/// or error).
+//baml:dispatches none
+//baml:trust_me_bro(suspend)
 function __await_any<T, E>(futures: root.future.Future<T, E>[]) -> int throws never {
-    $await_any
+    `
+        bb0: {
+            _0 = do_not_use_heap_call await_any(copy _1) -> [bb1];
+        }
+        bb1: {
+            return;
+        }
+    `
 }
 
 /// Settle with the FIRST future to settle, whether it succeeds or fails; the
