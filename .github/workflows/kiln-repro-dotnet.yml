@@ -19,6 +19,8 @@ jobs:
         include:
           - name: kiln-staging
             runs-on: trunk-staging=${{ github.run_id }}-${{ github.run_attempt }}..size=xlarge..memory=high..region=us-west-staging
+          - name: kiln-staging-no-template
+            runs-on: trunk-staging=${{ github.run_id }}-${{ github.run_attempt }}..size=small..template=none..region=us-west-staging
           - name: ubuntu-latest
             runs-on: ubuntu-latest
     runs-on: ${{ matrix.runs-on }}
@@ -36,6 +38,9 @@ jobs:
           cat /cache/trunk-template-variant 2>/dev/null || true
           grep -E 'SigIgn|SigBlk' /proc/self/status
           command -v sudo && sudo -n true && echo "sudo -n OK" || echo "sudo -n FAILED"
+          echo "RUSTUP_HOME=${RUSTUP_HOME:-unset} CARGO_HOME=${CARGO_HOME:-unset}"
+          rustup default || true
+          rustup toolchain list || true
           command -v dotnet || true
           readlink -f "$(command -v dotnet)" || true
           ls -ld /usr/share/dotnet /usr/share/dotnet/* || true
