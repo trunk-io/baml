@@ -109,3 +109,47 @@ jobs:
             echo "$fresh"
           fi
           echo "fresh after fix: $(find "$dotnet_root" -newermt 2001-01-01 | wc -l)"
+
+  backdate-install-dir:
+    name: backdate with DOTNET_INSTALL_DIR (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: kiln-staging
+            runs-on: trunk-staging=${{ github.run_id }}-${{ github.run_attempt }}..size=xlarge..memory=high..region=us-west-staging
+          - name: ubuntu-latest
+            runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 30
+    env:
+      DOTNET_INSTALL_DIR: ${{ github.workspace }}/../.dotnet
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.301
+
+      - name: Backdate .NET SDK install (verbatim)
+        run: |
+          dotnet_root="$(dirname "$(readlink -f "$(command -v dotnet)")")"
+          echo "dotnet root: $dotnet_root"
+          find "$dotnet_root" -exec touch -t 200001010000 {} + 2>/dev/null || true
+          if command -v sudo >/dev/null; then
+            sudo find "$dotnet_root" -exec touch -t 200001010000 {} + 2>/dev/null || true
+          fi
+          fresh="$(find "$dotnet_root" -newermt 2001-01-01 | head -5)"
+          if [ -n "$fresh" ]; then
+            echo "WARNING: some SDK files kept fresh mtimes (cache will under-hit):"
+            echo "$fresh"
+          fi
+
+      - name: dotnet info
+        if: always()
+        run: |
+          echo "DOTNET_INSTALL_DIR=$DOTNET_INSTALL_DIR"
+          command -v dotnet
+          dotnet --list-sdks
+          dotnet --info | head -40
